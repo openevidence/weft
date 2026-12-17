@@ -195,12 +195,47 @@ def assemble_reference(
             ctypes.byref(out_n),
         )
         if rc == -8:
-            # Unsorted (e.g., queryname-sorted) BAM detected in Pass 1 -> coordinate-sort cleanly via pysam.sort and retry!
+            # Unsorted BAM or cross-BAM @SQ contig-order mismatch detected in Pass 1:
+            # align each discordant BAM's own @SQ subset to first-seen global SN order, then coordinate-sort and retry.
             with tempfile.TemporaryDirectory() as sort_td:
+                global_rank: Dict[str, int] = {}
+                if len(eff_bams) > 1:
+                    for bp in eff_bams:
+                        with pysam.AlignmentFile(bp, "rb", check_sq=False) as fin:
+                            for sq in fin.header.to_dict().get("SQ", []):
+                                sn = sq["SN"]
+                                if sn not in global_rank:
+                                    global_rank[sn] = len(global_rank)
+
                 sorted_bams = []
+                sort_threads = str(max(1, threads if threads > 0 else 4))
                 for idx_s, bp in enumerate(eff_bams):
+                    src_for_sort = bp
+                    if len(eff_bams) > 1:
+                        with pysam.AlignmentFile(bp, "rb", check_sq=False) as fin:
+                            hdr_dict = fin.header.to_dict()
+                            sq_list = hdr_dict.get("SQ", [])
+                            ranks = [global_rank[sq["SN"]] for sq in sq_list]
+                            if len(ranks) > 1 and any(ranks[i] > ranks[i + 1] for i in range(len(ranks) - 1)):
+                                order = sorted(range(len(sq_list)), key=lambda i: ranks[i])
+                                old_to_new = {old_i: new_i for new_i, old_i in enumerate(order)}
+                                new_hdr = dict(hdr_dict)
+                                new_hdr["SQ"] = [sq_list[old_i] for old_i in order]
+                                if "HD" in new_hdr:
+                                    new_hdr["HD"] = {**new_hdr["HD"], "SO": "unsorted"}
+                                reordered = os.path.join(sort_td, f"reordered_{idx_s}.bam")
+                                with pysam.AlignmentFile(reordered, "wb", header=new_hdr) as fout:
+                                    for aln in fin.fetch(until_eof=True):
+                                        old_tid = aln.reference_id
+                                        old_mtid = aln.next_reference_id
+                                        if old_tid >= 0:
+                                            aln.reference_id = old_to_new[old_tid]
+                                        if old_mtid >= 0:
+                                            aln.next_reference_id = old_to_new[old_mtid]
+                                        fout.write(aln)
+                                src_for_sort = reordered
                     sb = os.path.join(sort_td, f"sorted_{idx_s}.bam")
-                    pysam.sort("-@", str(max(1, threads if threads > 0 else 4)), "-o", sb, bp)
+                    pysam.sort("-@", sort_threads, "-o", sb, src_for_sort)
                     sorted_bams.append(sb)
                 b_enc2 = [os.fsencode(p) for p in sorted_bams]
                 b_arr2 = (ctypes.c_char_p * len(b_enc2))(*b_enc2)

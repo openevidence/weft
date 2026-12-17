@@ -1389,3 +1389,96 @@ def test_v050_low_cov_zero_repeat_hifi_not_refused():
                 f.write(f"@r{i}\n{s}\n+\n{'I' * 1500}\n")
         res = assemble_denovo(fq, os.path.join(td, "o.fa"), threads=2, stranded="forward")
         assert res.n_transcripts == 0
+
+
+def test_multi_bam_discordant_sq_contig_order_matches_aligned_headers():
+    """Valid coordinate-sorted multi-BAM inputs with discordant @SQ contig orders (including paired-end
+    RNEXT and a partial dictionary with an extra contig) must assemble identically to aligned headers."""
+    def write_sorted_bam(path, sq_order, specs):
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": c, "LN": 5000} for c in sq_order]}
+        tid_of = {c: i for i, c in enumerate(sq_order)}
+        recs = []
+        for chrom, prefix, paired, n_reads in specs:
+            tid = tid_of[chrom]
+            for i in range(n_reads):
+                off = i % 5
+                if paired:
+                    r1 = pysam.AlignedSegment()
+                    r1.query_name = f"{prefix}_{chrom}_{i}"
+                    r1.query_sequence = "A" * (200 - off)
+                    r1.flag = 0x1 | 0x2 | 0x20 | 0x40
+                    r1.reference_id = tid
+                    r1.reference_start = 200 + off
+                    r1.mapping_quality = 60
+                    r1.cigar = [(0, 100 - off), (3, 300), (0, 100)]
+                    r1.next_reference_id = tid
+                    r1.next_reference_start = 620 + off
+                    r1.template_length = 620
+                    r1.query_qualities = pysam.qualitystring_to_array("I" * (200 - off))
+                    r1.set_tag("XS", "+")
+                    recs.append(r1)
+
+                    r2 = pysam.AlignedSegment()
+                    r2.query_name = f"{prefix}_{chrom}_{i}"
+                    r2.query_sequence = "A" * 200
+                    r2.flag = 0x1 | 0x2 | 0x10 | 0x80
+                    r2.reference_id = tid
+                    r2.reference_start = 620 + off
+                    r2.mapping_quality = 60
+                    r2.cigar = [(0, 100), (3, 250), (0, 100)]
+                    r2.next_reference_id = tid
+                    r2.next_reference_start = 200 + off
+                    r2.template_length = -620
+                    r2.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                    r2.set_tag("XS", "+")
+                    recs.append(r2)
+                else:
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"{prefix}_{chrom}_{i}"
+                    a.query_sequence = "A" * (420 - off)
+                    a.flag = 0
+                    a.reference_id = tid
+                    a.reference_start = 200 + off
+                    a.mapping_quality = 60
+                    a.cigar = [(0, 100 - off), (3, 300), (0, 220), (3, 250), (0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * (420 - off))
+                    a.set_tag("XS", "+")
+                    recs.append(a)
+        # Include an unmapped record (reference_id == -1, next_reference_id == -1) to verify -1 preservation
+        unm = pysam.AlignedSegment()
+        unm.query_name = "unmapped_rec"
+        unm.query_sequence = "A" * 100
+        unm.flag = 0x4
+        unm.reference_id = -1
+        unm.reference_start = -1
+        unm.next_reference_id = -1
+        unm.next_reference_start = -1
+        unm.query_qualities = pysam.qualitystring_to_array("I" * 100)
+        recs.sort(key=lambda r: (r.reference_id, r.reference_start))
+        recs.append(unm)
+        with pysam.AlignmentFile(path, "wb", header=hdr) as fout:
+            for r in recs:
+                fout.write(r)
+
+    with tempfile.TemporaryDirectory() as td:
+        bam_a = os.path.join(td, "a.bam")
+        bam_b_aligned = os.path.join(td, "b_aligned.bam")
+        bam_b_discord = os.path.join(td, "b_discord.bam")
+        specs_a = [("chr1", "peA", True, 12), ("chr2", "peA", True, 12)]
+        specs_b = [("chr1", "lrB", False, 10), ("chr2", "lrB", False, 10), ("chr3", "peB", True, 12)]
+        write_sorted_bam(bam_a, ["chr1", "chr2"], specs_a)
+        write_sorted_bam(bam_b_aligned, ["chr1", "chr2", "chr3"], specs_b)
+        write_sorted_bam(bam_b_discord, ["chr3", "chr2", "chr1"], specs_b)
+
+        def summarize(txs):
+            return sorted(
+                (t.chrom, t.strand, tuple(t.exons), round(t.abundance, 4), round(t.tpm, 2))
+                for t in txs
+            )
+
+        tx_aligned = assemble_reference([bam_a, bam_b_aligned], os.path.join(td, "aligned.gtf"), threads=2)
+        tx_discord = assemble_reference([bam_a, bam_b_discord], os.path.join(td, "discord.gtf"), threads=2)
+        tx_swapped = assemble_reference([bam_b_discord, bam_a], os.path.join(td, "swapped.gtf"), threads=2)
+        assert {t.chrom for t in tx_aligned} == {"chr1", "chr2", "chr3"}
+        assert summarize(tx_discord) == summarize(tx_aligned)
+        assert summarize(tx_swapped) == summarize(tx_aligned)
