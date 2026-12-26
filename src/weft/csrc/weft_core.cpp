@@ -4117,8 +4117,13 @@ int weft_ref_assemble_c(
         return weft::rg::run(bams, std::string(out_gtf), rf, ofa, stranded_mode, eff_threads,
                              use_umi != 0, ut, ct, gg, ocm, out_n_tx);
     } catch (...) {
+        weft::rg::last_error_buf() = "unexpected C++ exception in reference-guided assembler";
         return -5;
     }
+}
+
+const char* weft_ref_last_error() {
+    return weft::rg::last_error();
 }
 
 }  // extern "C"

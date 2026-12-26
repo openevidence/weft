@@ -2,7 +2,7 @@
 // sites, holes in the coverage, and every molecule as a path over these stretches. Positions run in the direction of
 // transcription: on the reverse strand they are negative.
 #pragma once
-#include "sample.hpp"
+#include "sweep.hpp"
 
 namespace weft::rg {
 
@@ -11,27 +11,34 @@ struct View {  // all molecules (way < 0), or one side of a division into halves
 };
 struct Intron {
     int left, right;       // the exon before it ends at left, the exon after it starts at right
-    float n = 0;           // NH-weighted molecules
-    int single = 0;        // of these, placed uniquely
+    int n = 0;             // molecules
+    int placed = 0;        // of these, those that are not here or elsewhere, as likely as not
     int distinct = 0;      // different molecules
     int reach = 0;         // the longest shorter side of a read across it
     float nl = 0, nr = 0;  // molecules in all introns that share its left site, its right site
     int kl = 0, kr = 0;    // how many introns these are
     float real = 1;        // probability that it is real
+    bool own = false;      // see Trust
 };
 
 struct Paths {  // paths over the nodes of a graph and how many molecules take them
     vector<int> node;
     vector<u32> first{0};
     vector<float> w, v;  // and how many of these are whole molecules
+    vector<array<float, 2>> share;  // how much of the fragments and of the whole ones is of this place: they can fit in others
     size_t size() const { return w.size(); }
     int length(size_t i) const { return first[i + 1] - first[i]; }
     const int* operator[](size_t i) const { return &node[first[i]]; }
     template <class It>
-    void add(It a, It b, float n, float whole = 0) {
+    void add(It a, It b, float n, float whole, array<float, 2> part) {
         node.insert(node.end(), a, b);
         first.push_back(node.size());
-        w.push_back(n), v.push_back(whole);
+        w.push_back(n), v.push_back(whole), share.push_back(part);
+    }
+    // the same with the numbers of another one
+    template <class It>
+    void add(It a, It b, const Paths& o, size_t i) {
+        add(a, b, o.w[i], o.v[i], o.share[i]);
     }
     bool less(size_t a, size_t b) const {
         return std::lexicographical_compare((*this)[a], (*this)[a] + length(a), (*this)[b], (*this)[b] + length(b));
@@ -47,17 +54,17 @@ class Tally {  // counts equal paths
     }
 
   public:
-    void add(const vector<int>& p, bool whole, float fw = 1.0f) {
+    void add(const vector<int>& p, float many, float share, bool whole) {  // so many molecules
         const int n = p.size();
         size_t i = hash(p.data(), n) & (slot.size() - 1);
         for (; slot[i]; i = (i + 1) & (slot.size() - 1)) {
             const u32 k = slot[i] - 1;
             if (P.length(k) == n && std::equal(p.begin(), p.end(), P[k])) {
-                P.w[k] += fw, P.v[k] += whole ? fw : 0.0f;
+                P.w[k] += many, P.v[k] += whole * many, P.share[k][whole] += share;
                 return;
             }
         }
-        P.add(p.begin(), p.end(), fw, whole ? fw : 0.0f);
+        P.add(p.begin(), p.end(), many, whole * many, {whole ? 0 : share, whole ? share : 0});
         slot[i] = P.size();
         if (2 * P.size() < slot.size()) return;
         slot.assign(2 * slot.size(), 0);
@@ -73,7 +80,7 @@ class Tally {  // counts equal paths
         std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return P.less(a, b); });
         Paths Q;
         Q.node.reserve(P.node.size()), Q.first.reserve(P.first.size()), Q.w.reserve(P.size());
-        for (u32 k : order) Q.add(P[k], P[k] + P.length(k), P.w[k], P.v[k]);
+        for (u32 k : order) Q.add(P[k], P[k] + P.length(k), P, k);
         return Q;
     }
 };
@@ -88,28 +95,34 @@ class Exons {
         float least = 0;  // least depth inside, and where
         int at = 0;
         int hole = 0;                               // bases without coverage that were bridged
+        int bare = 0, widest = 0;                   // between the stretch before it and this one: bases without coverage,
+                                                    // and the longest row of them
         float border = -99;                         // log odds that transcripts end or begin there
         float side[2] = {-99, -99};                 // that some end, for which the depth must fall; and that some begin
         int before = INT32_MAX, after = INT32_MIN;  // where those end that end here, and where the others begin
     };
     const Cfg& cf;
-    const Fragments& F;
+    const Segment& G;
+    Source* F;           // its molecules, while they are needed
+    const Molecules* M;  // the part of them that is open
     const Sample& S;
     const int strand;
     const View view;
     // A place inside a stretch where whole molecules begin (0) or end (1), while others pass
     struct Site {
         float odds = -99;  // log odds that transcripts begin, or end, there
-        int at = 0;
+        int at = 0;               // the place, or that of most of them if there are several
         float n = 0;              // molecules that do
         float all = 0, pass = 0;  // all that begin, or end, in the stretch or pass through it; and those that pass
+        int at2 = 0;              // the place where most of the others do that begin, or end, in the stretch
+        float n2 = 0;
     };
     struct Count {  // what the sample shows about such a place
-        int side;
-        double length, all, most;  // bases of the stretch; molecules; most ends in WIDE bases
-        bool operator<(const Count& o) const {
-            return std::tie(side, length, all, most) < std::tie(o.side, o.length, o.all, o.most);
-        }
+        int side, chrom, strand, at;
+        double length, all, pass, most;  // bases of the stretch; molecules, see Site; most ends in WIDE bases
+        bool first;                      // no other place in the stretch has more
+        double times;                    // the whole sample has so many times the molecules
+        bool own;                        // the gene is one of its own kind, see Trust
     };
     static constexpr int WIDE = 21;  // bases: the ends of the molecules of one transcript lie so close together
     static constexpr int START = -1, STOP = INT32_MAX;  // stand in a path before a start and after an end
@@ -123,8 +136,8 @@ class Exons {
         breaks;  // chance that one that reaches the stretch begins, or ends, there because it is broken
     float breaks_at[2] = {1, 1};  // and at a given place
 
-    Exons(const Cfg& c, const Sample& s, const Fragments& f, int strand_, View v)
-        : cf(c), F(f), S(s), strand(strand_), view(v) {
+    Exons(const Cfg& c, const Sample& s, const Segment& g, Source& f, int strand_, View v)
+        : cf(c), G(g), F(&f), S(s), strand(strand_), view(v) {
         introns();
         if (!J.empty()) divide(), apart();
     }
@@ -177,7 +190,7 @@ class Exons {
             n.least = 0;
             n.before = n.hi, n.after = N[j].lo;
             for (size_t z = i + 1; z <= j; ++z) {
-                n.hole += N[z].lo - n.hi;
+                n.hole += N[z].bare;
                 n.hi = N[z].hi;
                 gone[z] = 1;
             }
@@ -205,11 +218,13 @@ class Exons {
             double sum = 0, n = 0;
         };
         vector<array<Mean, 2>> far(N.size());  // where molecules of several stretches begin and end
-        for (size_t i = 0; i < F.size(); ++i) {
-            if (!mine(i)) continue;
+        each([&](size_t i) {
+            const double many = M->copies[i];
+            const float share = M->weight(i);
             int n = 0, end = 0, start = 0;  // number of parts, the gap between them
             int from = 0, till = 0;         // where the molecule begins and ends
             size_t second = 0;              // first path of the second part
+            bool beyond = false;            // some of it is in no stretch at a splice site
             k = 0;
             parts(i, [&](const Block* b, int m) {
                 if (n++)
@@ -224,6 +239,7 @@ class Exons {
                     if (z && intron(b[z - 1].second, b[z].first) < 0) fresh();
                     int x = t.first < t.second ? node(t.first) : -1;
                     if (x < 0) {
+                        beyond = true;
                         fresh();
                         continue;
                     }
@@ -245,24 +261,22 @@ class Exons {
             int u = -1, w = -1;
             for (size_t z = 0; z < k; ++z)
                 if (!v[z].empty()) u = u < 0 ? v[z].front() : u, w = v[z].back();
-            if (u != w) {
-                if (from >= N[u].lo) far[u][0].sum += from, ++far[u][0].n;
-                if (till <= N[w].hi) far[w][1].sum += till, ++far[w][1].n;
+            if (u >= 0 && (u != w || beyond)) {
+                if (from >= N[u].lo) far[u][0].sum += many * from, far[u][0].n += many;
+                if (till <= N[w].hi) far[w][1].sum += many * till, far[w][1].n += many;
             }
-            if (F.whole(i) && k == 1 && v[0].size() > 1) {  // where it begins and ends is told by the others
-                const float fw = F.weight(i);
-                read.add(v[0].begin(), v[0].end(), fw);
+            if (M->whole(i) && k == 1 && v[0].size() > 1) {  // where it begins and ends is told by the others
+                read.add(v[0].begin(), v[0].end(), many, many, {0, share});
                 ends.push_back({from, till});
-                continue;
+                return;
             }
-            const float fw = F.weight(i);
             for (size_t z = 0; z < k; ++z) {
                 if (v[z].size() > 1)
-                    tally.add(v[z], F.whole(i), fw);
+                    tally.add(v[z], many, share, M->whole(i));
                 else if (v[z].size() == 1 && view.way < 0 && (from < N[v[z][0]].before || till > N[v[z][0]].after))
-                    inside[v[z][0]][F.whole(i)] += fw;  // one between two exons of the stretch is of neither
+                    inside[v[z][0]][M->whole(i)] += share;  // one between two exons of the stretch is of neither
             }
-        }
+        });
         // a transcript goes at least as far as its molecules on average
         for (size_t u = 0; u < N.size(); ++u) {
             auto& x = N[u];
@@ -277,8 +291,19 @@ class Exons {
         vector<Count> c;
         for (size_t u = 0; u < site.size(); ++u)
             for (int s : {0, 1})
-                if (site[u][s].pass > 0) c.push_back({s, (double)N[u].hi - N[u].lo, site[u][s].all, site[u][s].n});
+                if (const Site& x = site[u][s]; x.n > 0) {
+                    c.push_back(count(u, s, x));
+                    if (!(x.pass > 0)) continue;
+                    c.push_back(c.back());
+                    c.back().at = x.at2, c.back().most = x.n2, c.back().first = false;
+                }
         return c;
+    }
+    Count count(size_t u, int s, const Site& x) const {
+        bool own = false;
+        for (int site : {N[u].lo, N[u].hi}) introns_at(site, [&](const Intron& q) { own |= q.own; });
+        return {s,      G.chrom, strand, x.at, (double)N[u].hi - N[u].lo, x.all,
+                x.pass, x.n,     true,   view.way < 0 ? 1.0 : 2.0,        own};
     }
     // The paths of whole molecules, with the starts and ends of transcripts where they begin or end there
     template <class E>
@@ -288,18 +313,46 @@ class Exons {
         for (size_t u = 0; u < site.size(); ++u)
             for (int s : {0, 1}) {
                 auto& x = site[u][s];
-                x.odds = x.pass > 0 && x.n > 0 ? law.odds({s, (double)N[u].hi - N[u].lo, x.all, x.n}) : -99;
+                x.odds = x.pass > 0 && x.n > 0 ? law.odds(count(u, s, x), S) : -99;
             }
+        // Several transcripts can begin, or end, in one stretch, each at a place of its own: the next place is where most
+        // of the molecules do that do so at none before it
+        vector<array<bool, 2>> there(read.size(), {false, false});
+        vector<End> w;
+        for (int s : {0, 1}) {
+            w.clear();
+            for (size_t i = 0; i < read.size(); ++i) {
+                const End x = end(i, s);
+                if (site[x.stretch][s].odds > -SURE) w.push_back(x);
+            }
+            std::sort(w.begin(), w.end());
+            for (size_t i = 0, j; i < w.size(); i = j) {
+                const int u = w[i].stretch;
+                for (j = i; j < w.size() && w[j].stretch == u; ++j) {}
+                Site x = site[u][s];
+                for (size_t to = j; x.odds > -SURE;) {
+                    size_t k = i;
+                    for (size_t z = i; z < to; ++z)
+                        if (std::abs(w[z].at - x.at) <= WIDE / 2)
+                            there[w[z].read][s] = true;
+                        else
+                            w[k++] = w[z];
+                    if (k == to) break;
+                    to = k, x.n = 0;
+                    densest(w, i, to, x);
+                    x.odds = x.n > 0 ? law.odds(count(u, s, x), S) : -99;
+                    if (x.odds > -SURE) site[u][s].n += x.n;
+                }
+            }
+        }
         vector<int> q;
         for (size_t i = 0; i < read.size(); ++i) {
             const int* p = read[i];
-            const int m = read.length(i);
-            const Site &a = site[p[0]][0], &b = site[p[m - 1]][1];
             q.clear();
-            if (a.odds > -SURE && std::abs(ends[i].first - a.at) <= WIDE / 2) q.push_back(START);
-            q.insert(q.end(), p, p + m);
-            if (b.odds > -SURE && std::abs(ends[i].second - b.at) <= WIDE / 2) q.push_back(STOP);
-            tally.add(q, true, read.w[i]);
+            if (there[i][0]) q.push_back(START);
+            q.insert(q.end(), p, p + read.length(i));
+            if (there[i][1]) q.push_back(STOP);
+            tally.add(q, read.w[i], read.share[i][1], true);
         }
         read = Paths(), ends.clear();
         P = tally.sorted();
@@ -321,34 +374,56 @@ class Exons {
     }
 
   private:
-    static constexpr int GAP = 2048;  // bases: what lies in a longer hole is no exon
     Tally tally;
     Paths read;  // whole molecules, and where they begin and end
     vector<Block> ends;
+    struct End {  // of a whole molecule
+        int stretch, at;
+        float n;
+        int read;
+        bool operator<(const End& o) const { return std::tie(stretch, at, n) < std::tie(o.stretch, o.at, o.n); }
+    };
+    End end(size_t i, int s) const {
+        return {read[i][s ? read.length(i) - 1 : 0], s ? ends[i].second : ends[i].first, read.w[i], (int)i};
+    }
+    // the place where most of these begin, or end
+    static void densest(const vector<End>& w, size_t from, size_t to, Site& x) {
+        float n = 0;
+        for (size_t a = from, b = from; a < to; n -= w[a++].n) {
+            for (; b < to && w[b].at < w[a].at + WIDE; ++b) n += w[b].n;
+            if (n <= x.n) continue;
+            x.n = n;
+            size_t k = a;  // the one in the middle
+            for (float left = std::floor(n / 2); left >= w[k].n; ++k) left -= w[k].n;
+            x.at = w[k].at;
+        }
+    }
     // where most of the molecules begin that begin in a stretch, and where most end
     void sites() {
         if (!read.size()) return;
         site.assign(N.size(), {});
-        vector<Block> v[2];  // stretch and place
-        for (size_t i = 0; i < read.size(); ++i) {
-            const int m = read.length(i);
-            for (int z = 0; z < m; ++z)
-                for (int s : {0, 1})
-                    if (z != (s ? m - 1 : 0)) ++site[read[i][z]][s].pass;
-            v[0].push_back({read[i][0], ends[i].first}), v[1].push_back({read[i][m - 1], ends[i].second});
-        }
+        vector<End> v[2], rest;
+        for (size_t i = 0; i < read.size(); ++i)
+            for (int s : {0, 1}) {
+                const int m = read.length(i);
+                for (int z = 0; z < m; ++z)
+                    if (z != (s ? m - 1 : 0)) site[read[i][z]][s].pass += read.w[i];
+                v[s].push_back(end(i, s));
+            }
         for (int s : {0, 1}) {
             for (auto& x : site) x[s].all = x[s].pass;
             auto& w = v[s];
             std::sort(w.begin(), w.end());
             for (size_t i = 0, j; i < w.size(); i = j) {
-                for (j = i; j < w.size() && w[j].first == w[i].first; ++j) {}
-                auto& x = site[w[i].first][s];
-                x.all += j - i;
-                for (size_t a = i, b = i; a < j; ++a) {
-                    while (b < j && w[b].second < w[a].second + WIDE) ++b;
-                    if (b - a > x.n) x.n = b - a, x.at = w[a + (b - a) / 2].second;
-                }
+                auto& x = site[w[i].stretch][s];
+                for (j = i; j < w.size() && w[j].stretch == w[i].stretch; ++j) x.all += w[j].n;
+                densest(w, i, j, x);
+                rest.clear();
+                for (size_t z = i; z < j; ++z)
+                    if (std::abs(w[z].at - x.at) > WIDE / 2) rest.push_back(w[z]);
+                Site y;
+                densest(rest, 0, rest.size(), y);
+                x.at2 = y.at, x.n2 = y.n;
             }
         }
     }
@@ -364,12 +439,20 @@ class Exons {
     mutable vector<State> reached;
     mutable int near_cut = 0, near_node = 0;  // where the last search ended: the next one ends close by
 
-    bool in(size_t i) const { return view.way < 0 || F.side(i, view.way) == view.side; }
-    bool mine(size_t i) const { return (F.strand(i) == strand || F.strand(i) == 2) && in(i); }
+    template <class Fn>
+    void each(Fn fn) {  // of the molecules that may be of this strand, in this view
+        F->each([&](const Molecules& m, size_t i) {
+            M = &m;
+            if (mine(m, i)) fn(i);
+        });
+    }
+    bool mine(const Molecules& m, size_t i) const {
+        return m.strand(i) != 1 - strand && (view.way < 0 || m.side(i, view.way) == view.side);
+    }
     // the parts of a molecule, two if its mates do not overlap, as blocks in the direction of transcription
     template <class Fn>
     void parts(size_t i, Fn fn) const {
-        const Block *a = &F.block[F.first[i]], *c = a + F.cut[i], *b = &F.block[0] + F.first[i + 1];
+        const Block *a = (*M)[i], *c = a + M->cut[i], *b = a + M->blocks(i);
         if (!strand) {
             fn(a, (int)(c - a));
             if (c < b) fn(c, (int)(b - c));
@@ -419,55 +502,50 @@ class Exons {
     }
     void introns() {
         struct Seen {
-            int l, r;
-            u32 key;
-            int reach;
-            bool several;
-            float w;
-            bool operator<(const Seen& o) const {
-                return std::tie(l, r, key, reach, several) < std::tie(o.l, o.r, o.key, o.reach, o.several);
-            }
+            int l, r, reach;
+            bool operator<(const Seen& o) const { return std::tie(l, r, reach) < std::tie(o.l, o.r, o.reach); }
         };
-        vector<Seen> v;
-        for (size_t i = 0; i < F.size(); ++i) {
-            if (F.strand(i) != strand || !in(i)) continue;
-            const size_t o = v.size();
+        vector<Seen> one;  // those of a molecule
+        size_t many = 1 << 12;
+        auto together = [&] {
+            std::sort(J.begin(), J.end(),
+                      [](const Intron& a, const Intron& b) { return std::tie(a.left, a.right) < std::tie(b.left, b.right); });
+            size_t w = 0;
+            for (auto& x : J)
+                if (w && J[w - 1].left == x.left && J[w - 1].right == x.right) {
+                    Intron& y = J[w - 1];
+                    y.n += x.n, y.placed += x.placed, y.distinct += x.distinct, y.reach = std::max(y.reach, x.reach);
+                } else {
+                    J[w++] = x;
+                }
+            J.resize(w);
+        };
+        each([&](size_t i) {
+            if (M->strand(i) != strand) return;
+            one.clear();
             parts(i, [&](const Block* b, int m) {
                 int all = 0, before = 0;
                 for (int z = 0; z < m; ++z) all += b[z].second - b[z].first;
                 for (int z = 0; z + 1 < m; ++z) {
                     before += b[z].second - b[z].first;
-                    v.push_back({b[z].second, b[z + 1].first, F.key[i], std::min(before, all - before), F.several(i), F.weight(i)});
+                    one.push_back({b[z].second, b[z + 1].first, std::min(before, all - before)});
                 }
             });
-            if (v.size() < o + 2) continue;
-            std::sort(v.begin() + o, v.end());  // both mates can show the same intron of the molecule
-            size_t w = o;
-            for (size_t z = o; z < v.size(); ++z)
-                if (w > o && v[w - 1].l == v[z].l && v[w - 1].r == v[z].r)
-                    v[w - 1].reach = std::max(v[w - 1].reach, v[z].reach);
-                else
-                    v[w++] = v[z];
-            v.resize(w);
-        }
-        std::sort(v.begin(), v.end());
-        for (size_t i = 0; i < v.size();) {
-            Intron q{v[i].l, v[i].r};
-            size_t j = i;
-            for (; j < v.size() && v[j].l == v[i].l && v[j].r == v[i].r; ++j) {
-                q.n += v[j].w;
-                q.single += !v[j].several;
-                q.distinct += j == i || v[j].key != v[j - 1].key;
-                q.reach = std::max(q.reach, v[j].reach);
-            }
-            if (!S.trust.empty()) {
-                const auto& t = S.trust[2 * (&F - &S.F[0]) + strand];
-                const Trust k = strand ? Trust{-q.right, -q.left, 0, 0} : Trust{q.left, q.right, 0, 0};
-                const auto it = std::lower_bound(t.begin(), t.end(), k);
-                if (it != t.end() && it->left == k.left && it->right == k.right) q.real = it->real;
-            }
-            J.push_back(q);
-            i = j;
+            if (one.size() > 1) std::sort(one.begin(), one.end());  // both mates can show the same intron
+            const int n = M->copies[i];
+            for (size_t z = 0; z < one.size(); ++z)
+                if (z + 1 == one.size() || one[z].l != one[z + 1].l || one[z].r != one[z + 1].r)
+                    J.push_back({one[z].l, one[z].r, n, M->adrift(i) ? 0 : n, M->different(i), one[z].reach});
+            if (J.size() > many) together(), many = std::max<size_t>(1 << 12, 2 * J.size());
+        });
+        together();
+        J.shrink_to_fit();
+        for (auto& q : J) {
+            const auto& t = G.trust[strand];
+            const Trust k = strand ? Trust{-q.right, -q.left, 0, 0} : Trust{q.left, q.right, 0, 0};
+            const auto it = std::lower_bound(t.begin(), t.end(), k);
+            if (it != t.end() && it->left == k.left && it->right == k.right) q.real = it->real, q.own = it->own;
+            if (!q.placed) q.real /= 2;
         }
         const int n = J.size();
         right.resize(n);
@@ -500,7 +578,7 @@ class Exons {
     }
     // Where genes without introns lie in the same covered sequence, the exons beside them end, or begin, before them
     void apart() {
-        for (auto& g : S.alone[&F - &S.F[0]]) {
+        for (auto& g : G.alone) {
             if (g.p < 0.5 || g.track == !strand) continue;
             const int lo = strand ? -g.hi : g.lo, hi = strand ? -g.lo : g.hi;
             const int before = strand ? -g.after : g.before, after = strand ? -g.before : g.after;
@@ -525,100 +603,96 @@ class Exons {
             return kind[std::lower_bound(cuts.begin(), cuts.end(), x) - cuts.begin()];
         };
         for (auto& j : J) at(j.left) |= 1, at(j.right) |= 2;
-        vector<Block> B;
-        int low = INT32_MAX;
-        for (size_t i = 0; i < F.size(); ++i) {
-            if (!mine(i)) continue;
-            parts(i, [&](const Block* b, int m) {
-                for (int z = 0; z < m; ++z) {
-                    const Block t = trim(b[z], z == 0, z + 1 == m);
-                    if (t.first < t.second) B.push_back(t), low = std::min(low, t.first);
+        auto blocks = [&](Sweep& W, const Molecules& m, size_t i) {
+            M = &m;
+            if (!mine(m, i)) return;
+            const int many = m.copies[i];
+            parts(i, [&](const Block* b, int k) {
+                for (int z = 0; z < k; ++z) {
+                    const Block t = trim(b[z], z == 0, z + 1 == k);
+                    if (t.first < t.second) W.add(strand ? -t.second : t.first, strand ? -t.first : t.second, many);
                 }
             });
-        }
-        radix(B, low);
-        size_t k = 0;
-        for (size_t i = 0; i < B.size();) {
-            const int s = B[i].first;
-            int e = B[i++].second;
-            while (i < B.size() && B[i].first <= e) e = std::max(e, B[i++].second);
-            while (k < cuts.size() && cuts[k] < s) ++k;
-            int x = s;
-            u8 from = k < cuts.size() && cuts[k] == s ? kind[k++] : 0;
-            for (; k < cuts.size() && cuts[k] < e; ++k) {
-                N.push_back({x, cuts[k], 0, 0, from, kind[k]});
-                x = cuts[k];
-                from = kind[k];
-            }
-            N.push_back({x, e, 0, 0, from, k < cuts.size() && cuts[k] == e ? kind[k] : (u8)0});
-        }
-        vector<Block> gap;
-        for (size_t i = 0; i < F.size(); ++i) {
-            if (!mine(i) || F.cut[i] == F.first[i + 1] - F.first[i]) continue;
-            int n = 0, end = 0;
-            parts(i, [&](const Block* b, int m) {
-                if (n++ && b[0].first > end) {
-                    int u = node(end - 1);
-                    const int v = node(b[0].first);
-                    while (u >= 0 && u < v && N[u].hi == N[u + 1].lo) ++u;
-                    if (u >= 0 && u == v) gap.push_back({end, b[0].first});
-                }
-                end = b[m - 1].second;
-            });
-        }
-        // a block lies on a run of stretches, and covers whole all but its first and its last
-        vector<int> run(N.size() + 1, 0);
-        for (auto& b : B) {
-            const int u = node(b.first), v = node(b.second - 1);
-            ++run[u], --run[v + 1];
-            if (b.first > N[u].lo) --N[u].first;
-            if (b.second < N[v].hi) --N[v].last;
-        }
-        int n = 0;
-        for (size_t i = 0; i < N.size(); ++i) {
-            n += run[i];
-            N[i].first += n;
-            N[i].last += n;
-        }
-        profile(B, gap, low);
-    }
-    // the least depth in every stretch; the gap between two mates in one exon counts as covered
-    void profile(const vector<Block>& B, vector<Block>& gap, int low) {
-        radix(gap, low);
-        vector<int> end;
-        end.reserve(B.size() + gap.size());
-        for (auto& b : B) end.push_back(b.second);
-        for (auto& b : gap) end.push_back(b.second);
-        radix(end, low);
-        size_t i = 0, g = 0, k = 0;
-        int c = 0;
-        auto to = [&](int x) {  // the depth at x
-            for (; i < B.size() && B[i].first <= x; ++i) ++c;
-            for (; g < gap.size() && gap[g].first <= x; ++g) ++c;
-            for (; k < end.size() && end[k] <= x; ++k) --c;
         };
-        for (auto& x : N) {
-            to(x.lo);
-            x.least = c, x.at = x.lo;
-            while (true) {
-                int p = x.hi;
-                if (i < B.size()) p = std::min(p, B[i].first);
-                if (g < gap.size()) p = std::min(p, gap[g].first);
-                if (k < end.size()) p = std::min(p, end[k]);
-                if (p >= x.hi) break;
-                to(p);
-                if (c < x.least) x.least = c, x.at = p;
+        // The stretches along the chromosome; those that lie at no splice site are only gaps between the others
+        const int n = cuts.size();
+        auto cut = [&](int k) {
+            return strand ? -cuts[n - 1 - k] : cuts[k];
+        };
+        auto type = [&](int k) {
+            return strand ? kind[n - 1 - k] : kind[k];
+        };
+        int depth = 0, from = 0, first = 0, end = 0, k = 0;
+        u8 left = 0;
+        int bare = 0, widest = 0;  // since the last one
+        auto add = [&](int to, u8 right) {
+            const int gap = N.empty() ? 0 : from - end;
+            bare += gap, widest = std::max(widest, gap), end = to;
+            if (!left && !right) return;
+            N.push_back({from, to, (float)first, (float)depth, left, right});
+            N.back().bare = bare, N.back().widest = widest, bare = widest = 0;
+        };
+        Sweep::over(*F, blocks, [&](int x, int in, int out) {
+            const int after = depth + in - out;
+            for (; k < n && cut(k) < x; ++k)
+                if (depth) add(cut(k), type(k)), from = cut(k), left = type(k), first = depth;
+            const u8 here = k < n && cut(k) == x ? type(k) : 0;
+            if (depth && (!after || here)) add(x, here);
+            if (after && (!depth || here)) from = x, left = here, first = after;
+            depth = after, k += here > 0;
+        });
+        N.shrink_to_fit();
+        if (strand) {
+            std::reverse(N.begin(), N.end());
+            for (auto& x : N) {
+                std::swap(x.lo, x.hi), std::swap(x.first, x.last), std::swap(x.starts, x.ends);
+                x.lo = -x.lo, x.hi = -x.hi;
             }
+            for (size_t i = N.size(); i-- > 1;) N[i].bare = N[i - 1].bare, N[i].widest = N[i - 1].widest;
         }
+        // The least depth in every stretch; the gap between two mates in one of them counts as covered
+        for (auto& x : N) x.least = INFINITY;
+        size_t j = 0;
+        int since = 0;
+        depth = 0;
+        auto run = [&](int a, int b) {  // of equal depth
+            while (j < N.size() && a < b) {
+                Node& x = N[strand ? N.size() - 1 - j : j];
+                const int lo = strand ? -x.hi : x.lo, hi = strand ? -x.lo : x.hi;
+                if (lo >= b) return;
+                const int s = std::max(a, lo), e = std::min(b, hi);
+                if (s < e && (strand ? depth <= x.least : depth < x.least)) x.least = depth, x.at = strand ? -e : s;
+                j += e == hi || hi <= a, a = std::max(a, e);
+            }
+        };
+        Sweep::over(
+            *F,
+            [&](Sweep& W, const Molecules& m, size_t i) {
+                blocks(W, m, i);
+                if (!m.gap(i) || !mine(m, i)) return;
+                int parts_ = 0, last = 0;
+                parts(i, [&](const Block* b, int k) {
+                    if (parts_++ && b[0].first > last) {
+                        int u = node(last - 1);
+                        const int v = node(b[0].first);
+                        while (u >= 0 && u < v && N[u].hi == N[u + 1].lo) ++u;
+                        if (u >= 0 && u == v)
+                            W.add(strand ? -b[0].first : last, strand ? -last : b[0].first, m.copies[i]);
+                    }
+                    last = b[k - 1].second;
+                });
+            },
+            [&](int x, int in, int out) {
+                if (depth) run(since, x);
+                depth += in - out, since = x;
+            });
     }
     Stretch stretch(size_t i, size_t j, string& s) const {
         Stretch x{2 * !(N[i].starts & 2) + !(N[j].ends & 1), (double)N[j].hi - N[i].lo,
                   std::max({1.0f, N[i].first, N[j].last}),
                   i < j ? 0.0 : std::max(1.0f, std::min({N[i].least, N[i].first, N[i].last}))};
-        int gap = 0;
-        for (size_t z = i; z < j; ++z) gap = std::max(gap, N[z + 1].lo - N[z].hi);
         s.clear();
-        if (gap < GAP && !S.G.empty() && S.G.read(&F - &S.F[0], strand, N[i].lo, N[j].hi, s))
+        if (!S.G.empty() && S.G.read(G.chrom, strand, N[i].lo, N[j].hi, s))
             x.open = open_frame(s, x.chance);
         return x;
     }
@@ -630,7 +704,9 @@ class Exons {
             if (!(N[i].starts & 2) || N[i].ends) continue;
             size_t j = i;
             while (j + 1 < N.size() && !N[j].ends && !N[j + 1].starts) ++j;
-            if (j > i && (N[j].ends & 1)) fn(i, j);
+            int gap = 0;
+            for (size_t z = i; z < j; ++z) gap = std::max(gap, N[z + 1].widest);
+            if (j > i && (N[j].ends & 1) && gap < Molecules::GAP) fn(i, j);
             i = j;
         }
     }

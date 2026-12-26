@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weft-asm"
-version = "0.12.0"
+version = "0.13.0"
 description = "Unified de novo and reference-guided isoform transcriptome assembler with native UMI consensus-union and PARALLAX protein annotation"
 readme = "README.md"
 license = "MIT"
