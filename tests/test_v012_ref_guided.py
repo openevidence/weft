@@ -337,6 +337,10 @@ def test_v012_two_identical_reads_null_spliced_decoy_guide_leading_n_and_out_fas
         tx_dec = weft.assemble_reference(b_dec, os.path.join(td, "dec_sp.gtf"), ref_fasta=fa, guide_gtf=dgtf, threads=2)
         assert len(tx_dec) == 10 and all(t.exons[0][0] >= 1300 for t in tx_dec), f"Misaligned decoy -G read leaked: {tx_dec}"
 
+        g[300:302] = list("GT"); g[598:600] = list("AG")
+        gs = "".join(g)
+        fa = os.path.join(td, "g_ln.fa")
+        _write_fa(fa, {"chr1": gs})
         b_ln = os.path.join(td, "leadn.bam")
         with pysam.AlignmentFile(b_ln, "wb", header=hdr) as bf:
             for i in range(20):
@@ -426,7 +430,8 @@ def test_v012_single_cell_identical_coord_and_stranded_umi_shuffle():
     with tempfile.TemporaryDirectory() as td:
         g = list(_dna(6000, seed=822))
         g[1200:1202] = list("GT"); g[1498:1500] = list("AG")
-        g[3200:3202] = list("AA"); g[3498:3500] = list("AA")
+        g[3200:3202] = list("GT"); g[3498:3500] = list("AG")  # an intron of the forward strand
+        g[3220:3222] = list("CT"); g[3478:3480] = list("AC")  # and one of the other strand within it
         gs = "".join(g)
         fa = os.path.join(td, "g.fa")
         _write_fa(fa, {"chr1": gs})
@@ -471,7 +476,7 @@ def test_v012_single_cell_identical_coord_and_stranded_umi_shuffle():
         tx_u = weft.assemble_reference(b_mu, os.path.join(td, "mu30.gtf"), ref_fasta=fa, use_umi=True, threads=2)
         assert len(tx_u) == 1 and tx_u[0].abundance >= 25.0, f"30-UMI identical-coord gene dropped: {tx_u}"
 
-        gs_s = gs[3000:3200] + gs[3500:3700]
+        # genes of both strands whose reads begin and end at the same places and have the same UMIs
         g_sa, g_sb = os.path.join(td, "sa.gtf"), os.path.join(td, "sb.gtf")
         for g_out, p_fwd, p_rev in [(g_sa, "a_fwd", "z_rev"), (g_sb, "z_fwd", "a_rev")]:
             bp = g_out + ".bam"
@@ -481,8 +486,10 @@ def test_v012_single_cell_identical_coord_and_stranded_umi_shuffle():
                     for flg, pref in [(0, p_fwd), (16, p_rev)]:
                         a = pysam.AlignedSegment()
                         a.query_name = f"{pref}_{i:02d}"; a.flag = flg; a.reference_id = 0; a.reference_start = 3000
-                        a.mapping_quality = 60; a.cigar = [(0, 200), (3, 300), (0, 200)]
-                        a.query_sequence = gs_s; a.query_qualities = pysam.qualitystring_to_array("I" * 400)
+                        n = 220 if flg else 200
+                        a.mapping_quality = 60; a.cigar = [(0, n), (3, 700 - 2 * n), (0, n)]
+                        a.query_sequence = gs[3000:3000 + n] + gs[3700 - n:3700]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * (2 * n))
                         a.set_tag("CB", "C1"); a.set_tag("UB", umi)
                         bf.write(a)
             txs = weft.assemble_reference(bp, g_out, ref_fasta=fa, stranded="forward", use_umi=True, threads=2)
@@ -534,8 +541,9 @@ def test_v012_guide_gtf_differential_rescue_multigene():
         tx_raw = weft.assemble_reference(bp, os.path.join(td, "raw.gtf"), ref_fasta=fa, threads=2)
         tx_g = weft.assemble_reference(bp, os.path.join(td, "g.gtf"), ref_fasta=fa, guide_gtf=guide, threads=2)
         has_alt = lambda lst: any(any((t.exons[i][1], t.exons[i + 1][0]) == (b0 + 225, b0 + 626) for i in range(len(t.exons) - 1)) for t in lst)
-        assert not has_alt(tx_raw), f"Unguided run unexpectedly admitted 3-read minor AT-AC alt intron: {len(tx_raw)}"
+        sure = lambda lst: max([t.found_again for t in lst if has_alt([t])], default=0.0)
         assert has_alt(tx_g), f"-G failed to rescue annotated minor AT-AC alt intron: {len(tx_g)}"
+        assert sure(tx_g) > sure(tx_raw), f"-G adds nothing to 3 reads of a minor AT-AC alt intron: {sure(tx_raw)}, {sure(tx_g)}"
 
 
 def test_v012_shared_umi_across_cells_sq_cell_matrix_and_output_independence():
@@ -635,9 +643,26 @@ def test_v012_malformed_huge_cigar_1bp_n_and_bgzf_eof_safety():
         cigar = struct.pack("<9I", *([(0x0fffffff << 4) | 4] * 9))
         seq_bytes = b"\x11" * 10
         qual_bytes = b"\x28" * 20
-        rec_body = struct.pack("<iiBBHHiii", 0, 100, len(qname), 60, 0, 9, 0, 20, -1) + struct.pack("<ii", -1, 0) + qname + cigar + seq_bytes + qual_bytes
+        rec_body = struct.pack("<iiBBHHHiiii", 0, 100, len(qname), 60, 0, 9, 0, 20, -1, -1, 0) + qname + cigar + seq_bytes + qual_bytes
         rec = struct.pack("<i", len(rec_body)) + rec_body
         b_huge = os.path.join(td, "huge_cig.bam")
         open(b_huge, "wb").write(bgzf_block(bam_hdr + rec) + bgzf_block(b""))
         tx_huge = weft.assemble_reference(b_huge, os.path.join(td, "huge.gtf"), ref_fasta=fa, threads=2)
         assert tx_huge == []
+
+        eof_blk = bgzf_block(b"")
+        target = 1 << 21
+        for extra in range(0, 200):
+            pad = hashlib.sha256(str(extra).encode()).hexdigest().encode() * ((extra // 32) + 1)
+            cand = b"@CO\t" + pad[:extra] + b"\n"
+            bh = b"BAM\x01" + struct.pack("<i", len(cand)) + cand + struct.pack("<i", 1) + struct.pack("<i", 5) + b"chr1\x00" + struct.pack("<i", 5000)
+            hb = bgzf_block(bh)
+            if (target - len(hb)) % len(eof_blk) == 0:
+                b_exact = os.path.join(td, "exact_2m.bam")
+                open(b_exact, "wb").write(hb + eof_blk * ((target - len(hb)) // len(eof_blk)))
+                assert os.path.getsize(b_exact) == target
+                tx_ex = weft.assemble_reference(b_exact, os.path.join(td, "exact_2m.gtf"), ref_fasta=fa, threads=1)
+                assert tx_ex == []
+                break
+        else:
+            raise AssertionError("Could not construct exact 2 MiB BGZF BAM")

@@ -4,23 +4,10 @@
 // held out.
 #pragma once
 #include <atomic>
-#include "paths.hpp"
+#include "genes.hpp"
 
 namespace weft::rg {
 
-// Genes that lie close together are held out together: the part of the genome that a transcript belongs to, the same
-// for the mirror image of the chromosome
-static u8 part(const string& chrom, int size, int start, int end) {
-    u64 h = 1469598103934665603ULL;
-    for (char c : chrom) h = (h ^ (u8)c) * 1099511628211ULL;
-    return mix(mix(h + start / 1000000) + mix(h + (size - end) / 1000000) + SALT) & 255;
-}
-// a sum that does not depend on the order of its terms
-struct Sum {
-    __int128 v = 0;
-    void operator+=(double x) { v += (__int128)std::llrint(x * (1LL << 40)); }
-    operator double() const { return (double)v / (1LL << 40); }
-};
 // The loops below take most of the time. They have no branches and call nothing, so that a compiler takes many numbers
 // at once
 static inline float number(u32 x) {
@@ -80,22 +67,41 @@ struct Examples_ {
     struct Way {  // those from one division into halves, in order of the fold in which they are held out
         array<int, FOLDS + 1> at{};
         vector<int> number;
-        vector<Row> row;
-        Columns column;  // the same bins
+        Columns column;   // the bins
+        vector<Row> row;  // the same bins, of examples
         vector<float> n;
     };
     array<vector<float>, M> cut;
     vector<Way> way;
 
-    static float log2n(const array<float, M>& x) {
-        return M == evidence::N ? x[evidence::TAKES] / std::log(2.0) : 0;
-    }  // molecules
-    Row bins(const array<float, M>& x) const {
-        Row b{};
-        for (int f = 0; f < M; ++f) b[f] = std::lower_bound(cut[f].begin(), cut[f].end(), x[f]) - cut[f].begin();
-        return b;
+    typedef array<Short, M> Known;
+    // Molecules that a transcript gets, if equal ones are as likely copies of one as not: between all of them and those
+    // that are different
+    static float log2n(const Known& x) {
+        using namespace evidence;
+        return M == N ? (x[OWN] + (x[TAKES] + x[DISTINCT]) / 2) / std::log(2.0) : 0;
     }
-    Examples_(const vector<array<float, M>>& x, const vector<u8>& part, const vector<u8>& from, int ways, int th)
+    // Some of these, or others: what is known about each, and its part of the genome, if it is one of them
+    template <class What, class Part, class Is>
+    Way sorted(size_t n, What what, Part part, Is is) const {
+        Way W;
+        for (size_t i = 0; i < n; ++i)
+            if (is(i)) ++W.at[part(i) % FOLDS + 1];
+        for (int k = 0; k < FOLDS; ++k) W.at[k + 1] += W.at[k];
+        const int m = W.at[FOLDS];
+        W.number.resize(m), W.n.resize(m);
+        auto next = W.at;
+        for (size_t i = 0; i < n; ++i)
+            if (is(i)) W.number[next[part(i) % FOLDS]++] = i;
+        for (int k = 0; k < m; ++k) W.n[k] = log2n(what(W.number[k]));
+        for (int f = 0; f < M; ++f) {
+            W.column[f].resize(m);
+            for (int k = 0; k < m; ++k)
+                W.column[f][k] = std::lower_bound(cut[f].begin(), cut[f].end(), (float)what(W.number[k])[f]) - cut[f].begin();
+        }
+        return W;
+    }
+    Examples_(const vector<Known>& x, const vector<u8>& part, const vector<u8>& from, int ways, int th)
         : way(ways) {
         (void)th;
         const size_t n = x.size();
@@ -118,19 +124,11 @@ struct Examples_ {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(th)
         for (int w = 0; w < ways; ++w) {
             Way& W = way[w];
-            for (size_t i = 0; i < n; ++i)
-                if (from[i] == w) ++W.at[part[i] % FOLDS + 1];
-            for (int k = 0; k < FOLDS; ++k) W.at[k + 1] += W.at[k];
-            const int m = W.at[FOLDS];
-            W.number.resize(m), W.row.resize(m), W.n.resize(m);
-            for (auto& c : W.column) c.resize(m);
-            auto next = W.at;
-            for (size_t i = 0; i < n; ++i) {
-                if (from[i] != w) continue;
-                const int k = next[part[i] % FOLDS]++;
-                W.number[k] = i, W.row[k] = bins(x[i]), W.n[k] = log2n(x[i]);
-                for (int f = 0; f < M; ++f) W.column[f][k] = W.row[k][f];
-            }
+            W = sorted(n, [&](size_t i) -> const Known& { return x[i]; }, [&](size_t i) { return part[i]; },
+                       [&](size_t i) { return from[i] == w; });
+            W.row.assign(W.number.size(), Row{});
+            for (int f = 0; f < M; ++f)
+                for (size_t k = 0; k < W.row.size(); ++k) W.row[k][f] = W.column[f][k];
         }
     }
 };
@@ -141,7 +139,7 @@ class Learner_ {
     typedef Examples_<M> X_;
     typedef typename X_::Row Row;
     typedef typename X_::Way Way;
-    static constexpr int BINS = X_::BINS, FOLDS = X_::FOLDS, LEAVES = 16, PATIENCE = 20, MOST = 1000;
+    static constexpr int BINS = X_::BINS, FOLDS = X_::FOLDS, LEAVES = 16, STEP = 10, PATIENCE = 2 * STEP, MOST = 1000;
     static constexpr double RATE = 0.2;
     typedef array<i64, M * BINS> Hist;
     struct Tree {
@@ -151,27 +149,19 @@ class Learner_ {
         };
         vector<Split> split;
         array<float, LEAVES> v{};
-        static_assert(LEAVES <= 16, "u16 leaf bitmask requires LEAVES <= 16");
-        float value(const Row& b) const {
-            u32 at = (1u << LEAVES) - 1u;
-            for (auto& q : split) at &= ~(b[q.f] <= q.bin ? q.right : q.left);
-            return v[at ? (unsigned)std::countr_zero(at) : 0u];
-        }
-        // adds it to the sums of many
-        void add(const typename X_::Columns& c, int from, int to, float sign, float* s) const {
+        void add(const typename X_::Columns& c, int from, int to, float* s) const {  // to the sums of some
             static constexpr int MANY = 1024;
             u16 at[MANY];
-            for (; from < to; from += MANY) {
+            for (; from < to; from += MANY, s += MANY) {
                 const int n = std::min(MANY, to - from);
-                std::fill(at, at + n, (u16)((1u << LEAVES) - 1u));
+                std::fill(at, at + n, 0xffff);
                 for (auto& q : split) keep(&c[q.f][from], n, q.bin, ~q.right, ~q.left, at);
-                for (int i = 0; i < n; ++i) s[from + i] += sign * v[at[i] ? (unsigned)std::countr_zero(at[i]) : 0u];
+                for (int i = 0; i < n; ++i) s[i] += v[std::countr_zero((unsigned)at[i])];
             }
         }
     };
     struct Model {
         double a = 0, k = 0;  // log odds by the number of molecules alone: a + k log2(molecules)
-        int n_train = 0;
         vector<Tree> tree;
         vector<float> s;      // log odds so far, of all examples
         vector<u32> g;        // gradient and weight, 16 bits each; none for those that are held out
@@ -197,27 +187,28 @@ class Learner_ {
         gradient(s + end, y_ + end, W.at[FOLDS] - end, scale(W), g + end);
     }
     // Logistic regression on the number of molecules. An independent draw misses what was seen n times with probability
-    // 2^-n: log odds 0 for one molecule and log 3 for two. That law counts as one example.
-    static void start(Model& m, const vector<double>& n, const vector<double>& y) {
-        const double k0 = std::log(3.0);
+    // 2^-n; and one molecule is as likely a mistake as not, and every further one halves that, too. So what was seen once
+    // is found again in 1 of 4 cases, and what was seen twice in 9 of 16. That law counts as one example.
+    static void start(Model& m, const vector<float>& n, const vector<float>& y, int from, int to) {  // without these
+        const double a0 = -std::log(3.0), k0 = std::log(9 / 7.0) - a0;
         auto all = [&](double a, double k) {
             Sum l;
-            for (size_t i = 0; i < n.size(); ++i) {
+            for (int i = from ? 0 : to; i < (int)n.size(); i = i + 1 == from ? to : i + 1) {
                 const double s = a + k * n[i];
                 l += std::min(1e6, std::log1p(std::exp(-std::fabs(s))) + (s > 0 ? (1 - y[i]) * s : -y[i] * s));
             }
-            return l + (0.01 * a * a + (k - k0) * (k - k0)) / 2;
+            return l + ((a - a0) * (a - a0) + (k - k0) * (k - k0)) / 2;
         };
-        m.a = 0, m.k = k0;
+        m.a = a0, m.k = k0;
         double now_ = all(m.a, m.k);
         for (int round = 0; round < 100; ++round) {
             Sum g[2], h[3];
-            for (size_t i = 0; i < n.size(); ++i) {
+            for (int i = from ? 0 : to; i < (int)n.size(); i = i + 1 == from ? to : i + 1) {
                 const double p = 1 / (1 + std::exp(-m.a - m.k * n[i])), q = p * (1 - p);
                 g[0] += p - y[i], g[1] += (p - y[i]) * n[i];
                 h[0] += q, h[1] += q * n[i], h[2] += q * n[i] * n[i];
             }
-            const double ga = 0.01 * m.a + g[0], gk = m.k - k0 + g[1], haa = 0.01 + h[0], hak = h[1], hkk = 1 + h[2];
+            const double ga = m.a - a0 + g[0], gk = m.k - k0 + g[1], haa = 1 + h[0], hak = h[1], hkk = 1 + h[2];
             const double det = haa * hkk - hak * hak, da = (hkk * ga - hak * gk) / det,
                          dk = (haa * gk - hak * ga) / det;
             double c = 1, l = all(m.a - da, m.k - dk);
@@ -261,6 +252,11 @@ class Learner_ {
         for (int k = 0; k < FOLDS; ++k)
             for (int b = 0; b < M * BINS; ++b) h[k][b] = sum[b].v[k];
     }
+    struct Rows {  // what a thread keeps from one tree to the next
+        vector<int> row, other;
+    };
+    // More molecules at its weakest intron never speak against a transcript, nor does a larger share of different ones
+    static constexpr bool rises(int f) { return M == evidence::N && (f == evidence::OWN || f == evidence::DISTINCT); }
     // One tree on the gradients, leaf by leaf where it gains most. Both sides of a split keep at least the square root
     // of the information in the examples. Sums are integers, so their order does not matter.
     void grow(int k, const Hist& root) {
@@ -268,14 +264,17 @@ class Learner_ {
         Model& m = model[k];
         const int begin = W.at[k % FOLDS], end = W.at[k % FOLDS + 1], n = W.at[FOLDS] - (end - begin);
         const double scale_ = scale(W);
-        static thread_local vector<int> row, other;
+        auto& kept = Own::the<Rows>();
+        vector<int>&row = kept.row, &other = kept.other;
         row.resize(n), other.resize(n);
         for (int i = 0; i < n; ++i) row[i] = i < begin ? i : i + (end - begin);
         struct Leaf {
             int from, to;
             Hist h;
-            double gain;
-            int f, bin;
+            double gain = 0;
+            int f = 0, bin = 0;
+            double least = -1e9, most = 1e9;  // its value lies between these
+            double value(double g, double h) const { return std::min(most, std::max(least, -g / (h + 1))); }
         };
         auto low = [](i64 v) {
             return (double)(u32)v;
@@ -301,6 +300,11 @@ class Learner_ {
         auto best = [&](Leaf& l) {
             const i64 all = total(l);
             const double G = high(all) / scale_, H = low(all) / scale_;
+            auto worth = [&](double g, double h) {
+                const double v = l.value(g, h);
+                return -v * (2 * g + (h + 1) * v);
+            };
+            const double whole = worth(G, H);
             l.gain = 0;
             for (int f = 0; f < M; ++f) {
                 i64 v = 0;
@@ -309,14 +313,15 @@ class Learner_ {
                     const double gl = high(v) / scale_, hl = low(v) / scale_;
                     if (hl < least) continue;
                     if (H - hl < least) break;
-                    const double q = gl * gl / (hl + 1) + (G - gl) * (G - gl) / (H - hl + 1) - G * G / (H + 1);
+                    if (rises(f) && l.value(gl, hl) > l.value(G - gl, H - hl)) continue;
+                    const double q = worth(gl, hl) + worth(G - gl, H - hl) - whole;
                     if (q > l.gain + 1e-9) l.gain = q, l.f = f, l.bin = b;
                 }
             }
         };
         Tree t;
         vector<std::unique_ptr<Leaf>> leaf;
-        leaf.emplace_back(new Leaf{0, n, root, 0, 0, 0});
+        leaf.emplace_back(new Leaf{0, n, root});
         least = std::sqrt(low(total(*leaf[0])) / scale_);
         best(*leaf[0]);
         while ((int)leaf.size() < LEAVES) {
@@ -338,8 +343,8 @@ class Learner_ {
             for (auto& s : t.split)
                 for (u16* v : {&s.left, &s.right}) *v |= (*v >> z & 1) << q;
             t.split.push_back({a.f, a.bin, (u16)(1 << z), (u16)(1 << q)});
-            std::unique_ptr<Leaf> b(new Leaf{l, a.to, {}, 0, 0, 0});
-            a.to = l;
+            std::unique_ptr<Leaf> b(new Leaf{l, a.to, {}});
+            b->least = a.least, b->most = a.most, a.to = l;
             if (a.to - a.from < b->to - b->from) {
                 b->h = a.h;
                 fill(a);
@@ -348,16 +353,21 @@ class Learner_ {
                 fill(*b);
                 for (int i = 0; i < M * BINS; ++i) a.h[i] -= b->h[i];
             }
+            if (rises(a.f)) {
+                const i64 x = total(a), y = total(*b);
+                a.most = b->least =
+                    (a.value(high(x) / scale_, low(x) / scale_) + b->value(high(y) / scale_, low(y) / scale_)) / 2;
+            }
             best(a);
             best(*b);
             leaf.push_back(std::move(b));
         }
         for (int q = 0; q < (int)leaf.size(); ++q) {
             const i64 all = total(*leaf[q]);
-            t.v[q] = -RATE * high(all) / (low(all) + scale_);
+            t.v[q] = RATE * leaf[q]->value(high(all) / scale_, low(all) / scale_);
             for (int i = leaf[q]->from; i < leaf[q]->to; ++i) m.s[row[i]] += t.v[q];
         }
-        t.add(W.column, begin, end, 1, m.s.data());
+        if (begin < end) t.add(W.column, begin, end, m.s.data() + begin);
         m.loss.push_back(held_out(k));
         m.tree.push_back(std::move(t));
         gradients(k);
@@ -365,95 +375,96 @@ class Learner_ {
 
   public:
     explicit Learner_(const X_& X_) : X(X_) {}
-    // learns whether each example is found again, 0 to 1; or goes on from what it has learned to other answers
-    void fit(const vector<float>& found, int th) {
+    // Learns whether each example is found again, 0 to 1. The answers may depend on what has been learned so far: they
+    // are asked for again after every few trees
+    template <class Fn>
+    void fit(vector<float>& found, int th, Fn answers) {
         (void)th;
-        const bool first = model.empty();
-        const int ways = X.way.size(), had = trees;
-        if (first) y.resize(ways), model.resize(FOLDS * ways);
-        for (int w = 0; w < ways; ++w) {
-            y[w].resize(X.way[w].number.size());
-            for (size_t i = 0; i < y[w].size(); ++i) y[w][i] = found[X.way[w].number[i]];
-        }
+        const int ways = X.way.size();
+        y.resize(ways), model.resize(FOLDS * ways);
+        for (int w = 0; w < ways; ++w) y[w].resize(X.way[w].number.size());
+        auto ask = [&] {
+            for (int w = 0; w < ways; ++w)
+#pragma omp parallel for schedule(static) num_threads(th)
+                for (size_t i = 0; i < y[w].size(); ++i) y[w][i] = found[X.way[w].number[i]];
+        };
+        ask();
 #pragma omp parallel for schedule(dynamic, 1) num_threads(th)
         for (int k = 0; k < FOLDS * ways; ++k) {
             Model& m = model[k];
             const Way& W = X.way[k / FOLDS];
             const int n = W.at[FOLDS];
-            if (first) {
-                vector<double> a, b;
-                for (int i = 0; i < n; ++i)
-                    if (i < W.at[k % FOLDS] || i >= W.at[k % FOLDS + 1])
-                        a.push_back(W.n[i]), b.push_back(y[k / FOLDS][i]);
-                m.n_train = (int)a.size();
-                start(m, a, b);
-                m.s.resize(n), m.g.assign(n, 0);
-                for (int i = 0; i < n; ++i) m.s[i] = m.a + m.k * W.n[i];
-            }
-            for (size_t r = had; r < m.tree.size(); ++r) m.tree[r].add(W.column, 0, n, -1, m.s.data());  // of no help
-            m.tree.resize(had);
-            m.loss.assign(had + 1, held_out(k));
-            gradients(k);
+            start(m, W.n, y[k / FOLDS], W.at[k % FOLDS], W.at[k % FOLDS + 1]);
+            m.s.resize(n), m.g.assign(n, 0);
+            for (int i = 0; i < n; ++i) m.s[i] = m.a + m.k * W.n[i];
         }
+        auto all = [&](int round) {  // the loss of all models
+            double l = 0;
+            for (auto& m : model) l += m.loss[round];
+            return l;
+        };
         vector<Turn> turns(ways);
-        double least = 0, before = 0;
-        for (auto& m : model) before += m.loss[had];
-        least = before;
-        for (int round = had; round < had + MOST && round < trees + PATIENCE;) {
-            const int to = round + 10;
+        double before = 0, least = 0;
+        for (int round = 0; round < MOST && round < trees + PATIENCE;) {
+            if (answers(round)) ask();
+#pragma omp parallel for schedule(dynamic, 1) num_threads(th)
+            for (int k = 0; k < FOLDS * ways; ++k) model[k].loss.resize(round), model[k].loss.push_back(held_out(k)), gradients(k);
+            double here = all(round);  // these answers are new: how much better do the next trees do?
+            if (!round) before = here;
+            const int to = round + STEP;
 #pragma omp parallel num_threads(th)
 #pragma omp single
             for (int w = 0; w < ways; ++w)
 #pragma omp task firstprivate(w)
-                turn(w, 10, &turns[w]);
-            for (++round; round <= to; ++round) {
-                double l = 0;
-                for (auto& m : model) l += m.loss[round];
-                if (l < least) least = l, trees = round;
-            }
-            round = to;
+                turn(w, STEP, &turns[w]);
+            for (++round; round <= to; ++round)
+                if (all(round) < here) here = all(round), trees = round;
+            round = to, least = here;
         }
         const size_t n = std::max<size_t>(found.size(), 1);
-        LOG("learned from %zu examples: %d more trees; held-out loss %.4f, before %.4f", found.size(), trees - had,
-            least / n, before / n);
+        LOG("learned from %zu examples: %d trees; held-out loss %.4f, before %.4f", found.size(), trees, least / n,
+            before / n);
+    }
+    void fit(vector<float>& found, int th) {
+        fit(found, th, [](int) { return false; });
     }
     int size() const { return trees; }
-    bool has_train(int w, int part) const { return model[w * FOLDS + part % FOLDS].n_train > 0; }
-    // log odds by the models that did not see this part of the genome, for each division into halves; trees from ..
-    // size
-    void unseen(const array<float, M>& x, int part, int from, float* s) const {
-        const Row b = X.bins(x);
-        for (int w = 0; w < (int)X.way.size(); ++w) {
-            const Model& m = model[w * FOLDS + part % FOLDS];
-            if (!from) s[w] = m.a + m.k * X.log2n(x);
-            for (int r = from; r < trees; ++r) s[w] += m.tree[r].value(b);
-        }
-    }
-    // the probability for every transcript
-    void apply(const vector<Transcript*>& T, int th) const {
+    double base(int fold) const { return model[fold].a; }  // log odds before anything is known
+    // Log odds of others, for each division into halves, by the models that did not see their part of the genome: adds
+    // trees from .. to
+    void unseen(const Way& T, int from, int to, vector<vector<float>>& s, int th) const {
         (void)th;
-        const size_t block = 4096;
+        static constexpr int MANY = 4096;
+        const int ways = X.way.size(), n = T.number.size();
+        s.resize(ways);
+        for (auto& x : s) x.resize(n);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(th) collapse(2)
+        for (int w = 0; w < ways; ++w)
+            for (int a = 0; a < n; a += MANY)
+                for (int k = 0; k < FOLDS; ++k) {
+                    const Model& m = model[w * FOLDS + k];
+                    const int b = std::max(a, T.at[k]), e = std::min({n, a + MANY, T.at[k + 1]});
+                    if (b >= e) continue;
+                    for (int i = b; !from && i < e; ++i) s[w][i] = m.a + m.k * T.n[i];
+                    for (int r = from; r < to; ++r) m.tree[r].add(T.column, b, e, &s[w][b]);
+                }
+    }
+    // the mean of the probabilities by all models
+    void apply(const Way& T, vector<float>& p, int th) const {
+        (void)th;
+        static constexpr int MANY = 4096;
+        const int n = T.number.size();
 #pragma omp parallel for schedule(dynamic, 1) num_threads(th)
-        for (size_t from = 0; from < T.size(); from += block) {
-            const int n = std::min(block, T.size() - from);
-            typename X_::Columns c;
-            for (auto& x : c) x.resize(n);
-            for (int i = 0; i < n; ++i) {
-                const Row b = X.bins(T[from + i]->x);
-                for (int f = 0; f < M; ++f) c[f][i] = b[f];
+        for (int a = 0; a < n; a += MANY) {
+            const int m = std::min(MANY, n - a);
+            vector<float> s(m);
+            vector<double> sum(m, 0);
+            for (auto& x : model) {
+                for (int i = 0; i < m; ++i) s[i] = x.a + x.k * T.n[a + i];
+                for (int r = 0; r < trees; ++r) x.tree[r].add(T.column, a, a + m, s.data());
+                for (int i = 0; i < m; ++i) sum[i] += 1 / (1 + std::exp(-(double)s[i]));
             }
-            vector<float> s(n);
-            vector<double> p(n, 0);
-            int used = 0;
-            for (auto& m : model) {
-                if (!m.n_train) continue;
-                ++used;
-                for (int i = 0; i < n; ++i) s[i] = m.a + m.k * X.log2n(T[from + i]->x);
-                for (int r = 0; r < trees; ++r) m.tree[r].add(c, 0, n, 1, s.data());
-                for (int i = 0; i < n; ++i) p[i] += 1 / (1 + std::exp(-(double)s[i]));
-            }
-            const double denom = used ? (double)used : (double)model.size();
-            for (int i = 0; i < n; ++i) T[from + i]->p = p[i] / denom;
+            for (int i = 0; i < m; ++i) p[T.number[a + i]] = sum[i] / model.size();
         }
     }
 };

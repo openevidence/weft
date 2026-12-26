@@ -262,13 +262,19 @@ def assemble_reference(
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
 
+    detail = ""
+    if rc != 0 and hasattr(lib, "weft_ref_last_error"):
+        raw_err = lib.weft_ref_last_error()
+        if raw_err:
+            detail = raw_err.decode("utf-8", errors="replace")
+
     if rc == -2:
-        raise FileNotFoundError("Could not open input BAM, reference FASTA, or guide GTF.")
+        raise FileNotFoundError(detail or "Could not open input BAM, reference FASTA, or guide GTF.")
     if rc == -3:
-        raise OSError(f"Could not write output file: {out_gtf}")
+        raise OSError(detail or f"Could not write output file: {out_gtf}")
     if rc in (-4, -5, -6):
-        raise OSError("Truncated, malformed, or unreadable BAM file.")
+        raise OSError(detail or "Truncated, malformed, or unreadable BAM file.")
     if rc != 0:
-        raise RuntimeError(f"weft_ref_assemble_c failed with status {rc}")
+        raise RuntimeError(detail or f"weft_ref_assemble_c failed with status {rc}")
 
     return _parse_gtf_transcripts(out_gtf)

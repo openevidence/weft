@@ -4,7 +4,7 @@
 // frames than stretches of the same length elsewhere in the genome, and how many hills do tells how sure that is for
 // each. A hill with two such frames is two genes, which meet where the depth is least.
 #pragma once
-#include "sample.hpp"
+#include "sweep.hpp"
 
 namespace weft::rg {
 
@@ -26,27 +26,50 @@ class Plain {
         static int bin(double chance) { return std::min(N - 1, (int)(-4 * std::log10(std::max(chance, 1e-12)))); }
 
       public:
-        void learn(const vector<double>& hill, const vector<pair<double, double>>& other) {
+        // The chances of the longest frames in the hills, and in stretches elsewhere: several for one hill, with a weight
+        // of one in all
+        struct Seen {
+            static constexpr int ONE = 840;  // can be divided by all numbers up to 8
+            array<i64, N> hill{}, other{};
+            i64 hills = 0, others = 0, compared = 0;  // the last ones are the hills with stretches elsewhere
+            void add(double chance) { ++hill[bin(chance)], ++hills; }
+            void compare(const vector<double>& elsewhere) {
+                compared += !elsewhere.empty(), others += elsewhere.size();
+                for (double x : elsewhere) other[bin(x)] += ONE / elsewhere.size();
+            }
+            void add(const Seen& o) {
+                for (int b = 0; b < N; ++b) hill[b] += o.hill[b], other[b] += o.other[b];
+                hills += o.hills, others += o.others, compared += o.compared;
+            }
+        };
+        void learn(const Seen& s) {
+            real.fill(0);
+            if (!s.compared) return;
             struct Pool {
                 double n = 0, expected = 0;
                 int bins = 1;
             };
             vector<Pool> p(N);
-            const double unit = (hill.size() + 1.0) / (other.size() + 1.0);
-            for (double x : hill) ++p[bin(x)].n;
-            for (auto& x : other) p[bin(x.first)].expected += x.second;
+            const double unit = (s.hills + 1.0) / (s.others + 1.0);
+            for (int b = 0; b < N; ++b)
+                p[b].n = s.hill[b], p[b].expected = (double)s.other[b] / Seen::ONE * s.hills / s.compared;
             size_t k = 0;
             for (size_t b = 1; b < p.size(); ++b) {
                 p[++k] = p[b];
                 for (; k && p[k - 1].n * p[k].expected >= p[k].n * p[k - 1].expected; --k)
                     p[k - 1].n += p[k].n, p[k - 1].expected += p[k].expected, p[k - 1].bins += p[k].bins;
             }
-            const double none =
-                std::min(1.0, p[0].n / std::max(unit, p[0].expected));  // share of the hills that are no genes
+            // Are the hills different at all? The gain in likelihood must outweigh the number of differences (Schwarz), and
+            // the number of ways to place them
+            double gain = -0.5 * k * std::log((double)s.hills) - log_gamma(N) + log_gamma(k + 1) + log_gamma(N - k);
+            for (size_t i = 0; i <= k; ++i)
+                if (p[i].n) gain += p[i].n * std::log(p[i].n / (p[i].expected + unit));
+            const double any = 1 / (1 + std::exp(-gain)),
+                         none = std::min(1.0, p[0].n / std::max(unit, p[0].expected));  // share that are no genes
             for (int b = 0, i = 0, end = p[0].bins; b < N; ++b) {
                 if (b == end) end += p[++i].bins;
-                real[b] = p[i].n > 1 ? std::max(0.0, 1 - none * (p[i].expected + unit) / (p[i].n - 1))
-                                     : 0;  // as the others tell
+                if (p[i].n > 1) // as the others tell
+                    real[b] = any * std::max(0.0, 1 - none * (p[i].expected + unit) / (p[i].n - 1));
             }
         }
         double operator()(double chance) const { return real[bin(chance)]; }
@@ -54,16 +77,43 @@ class Plain {
     bool learned = false;
     Sample& S;
 
+    struct Hill {
+        u64 key;
+        int chrom, strand;
+        Block place;
+    };
     struct Found {
-        vector<double> hill;  // to learn from: the chance of the longest frame in every hill,
-        vector<pair<double, double>>
-            other;  // and in stretches elsewhere, those for one hill with a weight of one in all
+        vector<Hill> hill;  // to learn from
         vector<Alone> gene;
         size_t hills = 0;
     };
+    struct Middles {  // of molecules without introns, twice their places, as far as they are needed
+        vector<pair<int, u32>> v;
+        size_t sorted = 0;      // so many of them are
+        vector<double> before;  // how many lie before each
+        void add(int at, u32 n) { v.push_back({at, n}); }
+        void sort() {
+            std::sort(v.begin() + sorted, v.end());
+            std::inplace_merge(v.begin(), v.begin() + sorted, v.end());
+            sorted = v.size();
+            before.assign(v.size() + 1, 0);
+            for (size_t i = 0; i < v.size(); ++i) before[i + 1] = before[i] + v[i].second;
+        }
+        double up(int at) const {
+            return before[std::lower_bound(v.begin(), v.end(), pair<int, u32>(at, 0)) - v.begin()];
+        }
+        void forget(int at) {
+            auto gone = [&](const pair<int, u32>& x) {
+                return x.first < at;
+            };
+            const size_t n = std::count_if(v.begin(), v.begin() + sorted, gone);
+            v.erase(std::remove_if(v.begin(), v.end(), gone), v.end());
+            sorted -= n;
+        }
+    };
     struct Track {  // the molecules of a strand of a chromosome, or of both if they do not tell the strand
         int chrom, strand;
-        vector<int> own[2];               // twice the middle of fragments, and of whole molecules, without introns
+        Middles own[2];                   // of fragments, and of whole molecules
         vector<pair<int, double>> share;  // splice sites, and which share of the molecules there is spliced
     };
 
@@ -136,17 +186,17 @@ class Plain {
             if (right && from >= 0) add(from, m, true);
         }
     }
-    vector<Frame> frames(const Track& T, Block b, bool left, bool right) const {
+    vector<Frame> frames(int chrom, int strand, Block b, bool left, bool right) const {
         vector<Frame> v, w;
         string s;
         for (int t : {0, 1}) {
-            if (T.strand < 2 && T.strand != t) continue;
+            if (strand < 2 && strand != t) continue;
             s.clear(), w.clear();
-            S.G.read(T.chrom, t, t ? -b.second : b.first, t ? -b.first : b.second, s);
+            S.G.read(chrom, t, t ? -b.second : b.first, t ? -b.first : b.second, s);
             frames(s, t ? right : left, t ? left : right, w);
             for (auto& f : w) {
                 f = {t ? b.second - f.hi : b.first + f.lo, t ? b.second - f.lo : b.first + f.hi, t, f.chance, f.lead};
-                if (T.strand == 2) f.chance = std::min(1.0, 2 * f.chance);
+                if (strand == 2) f.chance = std::min(1.0, 2 * f.chance);
                 v.push_back(f);
             }
         }
@@ -156,9 +206,9 @@ class Plain {
         return v;
     }
     // a hill in parts, each with a frame of its own
-    vector<Block> parts(const Track& T, const vector<Run>& r, int hi, Block hill, bool left, bool right) const {
+    vector<Block> parts(const vector<Frame>& all, const vector<Run>& r, int hi, Block hill) const {
         vector<Block> f, v;
-        for (auto& x : frames(T, hill, left, right)) {
+        for (auto& x : all) {
             if (law(x.chance) < 0.5) break;
             if (std::all_of(f.begin(), f.end(), [&](const Block& y) { return x.hi <= y.first || x.lo >= y.second; }))
                 f.push_back({x.lo, x.hi});
@@ -184,8 +234,7 @@ class Plain {
     double again(const Track& T, const vector<Run>& r, int hi, Block b, double* n) const {
         for (int k : {0, 1}) {
             auto before = [&](int x) {  // one at the border counts half
-                const auto e = std::equal_range(T.own[k].begin(), T.own[k].end(), 2 * x);
-                return ((e.first - T.own[k].begin()) + (e.second - T.own[k].begin())) / 2.0;
+                return (T.own[k].up(2 * x) + T.own[k].up(2 * x + 1)) / 2;
             };
             n[k] = before(b.second) - before(b.first);
         }
@@ -198,45 +247,41 @@ class Plain {
     }
     // A covered stretch between two places where the coverage begins or ends (0), most exons end or begin while others
     // go on (1), or its own exon begins or ends (2). A hill that belongs to an exon is no gene of its own
-    void stretch(const Track& T, const vector<Run>& r, int hi, int begin, int end, Found& o) const {
+    void stretch(Track& T, const vector<Run>& r, int hi, int begin, int end, Found& o) const {
         const vector<Block> h = hills(r, hi);
         if (h.empty()) return;
+        for (auto& x : T.own) x.sort();
         const bool left = begin + (h[0].first == r[0].at) > 1, right = end + (h.back().second == hi) > 1;
         double n[2];
-        vector<Block> v;
+        struct Part {
+            Block place;
+            vector<Frame> f;  // without splice sites
+        };
+        vector<Part> v;
         for (size_t i = 0; i < h.size(); ++i) {
             const bool l = left && !i, e = right && i + 1 == h.size();
             if (learned) {
-                for (auto& b : parts(T, r, hi, h[i], l, e)) v.push_back(b);
+                vector<Frame> f = frames(T.chrom, T.strand, h[i], l, e);
+                const auto p = parts(f, r, hi, h[i]);
+                if (p.size() == 1 && !l && !e)
+                    v.push_back({h[i], std::move(f)});
+                else
+                    for (auto& b : p) v.push_back({b, frames(T.chrom, T.strand, b, false, false)});
             } else if (!l && !e && again(T, r, hi, h[i], n) >= 0.5) {
-                auto chance = [&](Block b) {
-                    const auto f = frames(T, b, false, false);
-                    return f.empty() ? 1 : f[0].chance;
-                };
-                const int size = S.size[T.chrom], length = h[i].second - h[i].first,
-                          at = size - h[i].second;  // the mirror image
-                vector<double> v;
-                for (int k = -4; k <= 4; ++k) {
-                    const Block b(at + k * length, at + (k + 1) * length);
-                    if (k && b.first >= 0 && b.second <= size && S.G.known(T.chrom, b.first, b.second))
-                        v.push_back(chance(b));
-                }
-                if (v.empty()) continue;
-                o.hill.push_back(chance(h[i]));
-                for (double x : v) o.other.push_back({x, 1.0 / v.size()});
+                o.hill.push_back({Molecules::content(&h[i], 1, 1, T.strand, S.size[T.chrom]), T.chrom, T.strand, h[i]});
             }
         }
         o.hills += h.size();
         for (size_t i = left; i + right < v.size(); ++i) {
-            const Block& b = v[i];
-            const auto f = frames(T, b, false, false);
+            const Block& b = v[i].place;
+            const auto& f = v[i].f;
             if (f.empty()) continue;
             Alone x{b.first,
                     b.second,
                     f[0].strand,
                     T.strand,
-                    left ? v[0].second : b.first,
-                    right ? v.back().first : b.second,
+                    left ? v[0].place.second : b.first,
+                    right ? v.back().place.first : b.second,
                     {},
                     0};
             x.p = law(f[0].chance) * again(T, r, hi, b, x.n);
@@ -248,106 +293,154 @@ class Plain {
             if (x.p > 0) o.gene.push_back(x);
         }
     }
-    void track(int c, int strand, Found& o) const {
-        const Fragments& F = S.F[c];
-        Track T{c, strand, {}, {}};
-        vector<int> from, to;
-        for (size_t i = 0; i < F.size(); ++i) {
-            if (strand < 2 && F.strand(i) != strand) continue;
-            const u32 a = F.first[i], z = F.first[i + 1], cut = a + F.cut[i];
-            const bool near = cut < z && F.block[cut].first - F.block[cut - 1].second < S.longest;
-            if (z - a == (cut < z ? 2 : 1)) T.own[F.whole(i)].push_back(F.block[a].first + F.block[z - 1].second);
-            for (u32 b = a; b < z; ++b) {
-                from.push_back(F.block[b].first);
+    void track(const Segment& G, Source& F, int strand, Found& o) const {
+        Track T{G.chrom, strand, {}, {}};
+        bool own = false;  // are the middles needed?
+        auto blocks = [&](Sweep& W, const Molecules& M, size_t i) {
+            if (strand < 2 && M.strand(i) != strand) return;
+            const Block *b = M[i], *end = b + M.blocks(i), *cut = b + M.cut[i];
+            const int n = M.copies[i];
+            const bool near = cut < end && cut->first - cut[-1].second < S.longest;
+            if (own && M.plain(i)) T.own[M.whole(i)].add(b->first + end[-1].second, n);
+            for (; b < end; ++b) {
+                const int from = b->first;
                 if (near && b + 1 == cut) ++b;
-                to.push_back(F.block[b].second);
+                W.add(from, b->second, n);
             }
-        }
-        if (from.empty()) return;
-        radix(from, 0), radix(to, 0);
-        for (auto& x : T.own) std::sort(x.begin(), x.end());
+        };
         // splice sites that most of the molecules there use: exons begin or end there
-        std::map<pair<int, bool>, double> site;
+        struct Site {
+            int at;
+            bool ends;
+            double n;  // spliced molecules
+            bool operator<(const Site& x) const { return std::tie(at, ends) < std::tie(x.at, x.ends); }
+        };
+        vector<Site> site;
         for (int s : {0, 1})
             if (strand == 2 || strand == s)
-                for (auto& x : S.trust[2 * c + s])
-                    if (x.real >= 0.5) site[{x.left, true}] += x.reads, site[{x.right, false}] += x.reads;
+                for (auto& x : G.trust[s])
+                    if (x.real >= 0.5) site.push_back({x.left, true, x.reads}), site.push_back({x.right, false, x.reads});
+        std::stable_sort(site.begin(), site.end());
+        size_t w = 0;
+        for (auto& x : site)
+            if (w && !(site[w - 1] < x))
+                site[w - 1].n += x.n;
+            else
+                site[w++] = x;
+        site.resize(w);
         vector<pair<int, bool>> cuts;
-        for (auto& [x, n] : site) {
-            const double over = (std::lower_bound(from.begin(), from.end(), x.first) - from.begin()) -
-                                (std::upper_bound(to.begin(), to.end(), x.first) - to.begin());
-            if (n > over) cuts.push_back(x);
-            T.share.push_back({x.first, n / (n + over)});
+        if (w) {
+            size_t k = 0;
+            double depth = 0;
+            auto pass = [&](double over) {  // so many go on over the next site
+                const Site& x = site[k++];
+                if (x.n > over) cuts.push_back({x.at, x.ends});
+                T.share.push_back({x.at, x.n / (x.n + over)});
+            };
+            Sweep::over(F, blocks, [&](int x, int in, int out) {
+                while (k < w && site[k].at < x) pass(depth);
+                while (k < w && site[k].at == x) pass(depth - out);
+                depth += in - out;
+            });
+            while (k < w) pass(0);
         }
+        own = true;
         vector<Run> r;
-        size_t i = 0, j = 0, k = 0;
-        int depth = 0;
-        int left = 0;
-        while (i < from.size() || j < to.size()) {
-            const int x = std::min(i < from.size() ? from[i] : INT32_MAX, j < to.size() ? to[j] : INT32_MAX);
+        size_t k = 0;
+        int depth = 0, left = 0;
+        auto done = [&](int to, int end) {
+            stretch(T, r, to, left, end, o);
+            r.clear();
+            for (auto& x : T.own) x.forget(2 * to);
+        };
+        Sweep::over(F, blocks, [&](int x, int in, int out) {
             for (; k < cuts.size() && cuts[k].first <= x;) {
                 const int y = cuts[k].first;
                 bool begins = false, ends = false;
                 for (; k < cuts.size() && cuts[k].first == y; ++k) (cuts[k].second ? ends : begins) = true;
-                if (!r.empty()) stretch(T, r, y, left, 1 + ends, o);
-                r.clear(), left = 1 + begins;
+                if (!r.empty()) done(y, 1 + ends);
+                left = 1 + begins;
                 if (depth && y < x) r.push_back({y, depth});
             }
-            for (; i < from.size() && from[i] == x; ++i) ++depth;
-            for (; j < to.size() && to[j] == x; ++j) --depth;
+            depth += in - out;
             if (depth) {
                 if (r.empty() && !(k && cuts[k - 1].first == x)) left = 0;
                 if (r.empty() || r.back().depth != depth) r.push_back({x, depth});
             } else if (!r.empty()) {
-                stretch(T, r, x, left, 0, o);
-                r.clear(), left = 0;
+                done(x, 0), left = 0;
             }
-        }
+        });
     }
 
   public:
     Plain(Sample& S_, int th) : S(S_) {
-        (void)th;
-        S.alone.assign(S.F.size(), {});
         if (S.G.empty()) return;
         double known = 0, all = 0;  // of the molecules without introns: those that tell their strand
-        for (auto& F : S.F)
-            for (size_t i = 0; i < F.size(); ++i)
-                if (F.first[i + 1] - F.first[i] == (F.cut[i] < F.first[i + 1] - F.first[i] ? 2 : 1))
-                    known += F.strand(i) < 2, ++all;
-        vector<pair<int, int>> job;
-        for (int c = 0; c < (int)S.F.size(); ++c) {
-            if (known > 0.8 * all)
-                job.push_back({c, 0}), job.push_back({c, 1});
-            else
-                job.push_back({c, 2});
-        }
-        std::stable_sort(job.begin(), job.end(), [&](auto& a, auto& b) {
-            const size_t sa = S.F[a.first].size(), sb = S.F[b.first].size();
-            if (sa != sb) return sa > sb;
-            if (S.chrom[a.first] != S.chrom[b.first]) return S.chrom[a.first] < S.chrom[b.first];
-            return a.second < b.second;
+        for_segments(S.segment, 1, th, [&](int, int, Source& F) {
+            double k = 0, a = 0;
+            F.each([&](const Molecules& M, size_t i) {
+                if (M.plain(i)) k += (M.strand(i) < 2) * (double)M.copies[i], a += M.copies[i];
+            });
+#pragma omp atomic
+            known += k;
+#pragma omp atomic
+            all += a;
         });
+        const bool told = known > 0.8 * all;
         size_t hills = 0, genes = 0;
         for (int round : {0, 1}) {
-            vector<Found> found(job.size());
-#pragma omp parallel for schedule(dynamic, 1) num_threads(th)
-            for (size_t i = 0; i < job.size(); ++i) track(job[i].first, job[i].second, found[i]);
+            vector<Hill> hill;
+            vector<array<vector<Alone>, 2>> gene(S.segment.size());
+            for_segments(S.segment, told ? 2 : 1, th, [&](int g, int s, Source& F) {
+                Found f;
+                track(S.segment[g], F, told ? s : 2, f);
+                gene[g][s] = std::move(f.gene);
+#pragma omp critical(hill)
+                hill.insert(hill.end(), f.hill.begin(), f.hill.end()), hills += round ? 0 : f.hills;
+            });
             if (!round) {
-                vector<double> hill;
-                vector<pair<double, double>> other;
-                for (auto& x : found) {
-                    hill.insert(hill.end(), x.hill.begin(), x.hill.end()),
-                        other.insert(other.end(), x.other.begin(), x.other.end());
-                    hills += x.hills;
-                }
-                law.learn(hill, other), learned = true;
+                learn(hill, th);
                 continue;
             }
-            for (size_t i = 0; i < job.size(); ++i)
-                for (auto& x : found[i].gene) S.alone[job[i].first].push_back(x), genes += x.p >= 0.5;
+            for (size_t g = 0; g < gene.size(); ++g)
+                for (auto& v : gene[g])
+                    for (auto& x : v) S.segment[g].alone.push_back(x), genes += x.p >= 0.5;
         }
         LOG("%zu hills in the depth between the main splice sites, %zu of them genes without introns", hills, genes);
+    }
+
+  private:
+    void learn(vector<Hill>& hill, int th) {
+        static constexpr size_t MANY = 1 << 16;  // are enough to say what is elsewhere
+        std::sort(hill.begin(), hill.end(), [](const Hill& a, const Hill& b) {
+            return std::tie(a.key, a.place, a.strand, a.chrom) < std::tie(b.key, b.place, b.strand, b.chrom);
+        });
+        typename Law::Seen seen;
+        in_pieces(hill.size(), 256, th, [&](size_t from, size_t to) {
+            typename Law::Seen s;
+            vector<double> v;
+            for (size_t i = from; i < to; ++i) {
+                const Hill& h = hill[i];
+                auto chance = [&](Block b) {
+                    const auto f = frames(h.chrom, h.strand, b, false, false);
+                    return f.empty() ? 1 : f[0].chance;
+                };
+                s.add(chance(h.place));
+                if (i >= MANY) continue;
+                v.clear();
+                const int size = S.size[h.chrom], length = h.place.second - h.place.first,
+                          at = size - h.place.second;  // the mirror image
+                for (int k = -4; k <= 4; ++k) {
+                    const Block b(at + k * length, at + (k + 1) * length);
+                    if (k && b.first >= 0 && b.second <= size && S.G.known(h.chrom, b.first, b.second))
+                        v.push_back(chance(b));
+                }
+                s.compare(v);
+            }
+#pragma omp critical(seen)
+            seen.add(s);
+        });
+        law.learn(seen), learned = true;
     }
 };
 

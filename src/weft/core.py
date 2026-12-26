@@ -264,6 +264,9 @@ def _load_c_lib():
                     ctypes.POINTER(ctypes.c_int),
                 ]
                 lib.weft_ref_assemble_c.restype = ctypes.c_int
+                if hasattr(lib, "weft_ref_last_error"):
+                    lib.weft_ref_last_error.argtypes = []
+                    lib.weft_ref_last_error.restype = ctypes.c_char_p
                 _C_LIB = lib
                 break
             except OSError:

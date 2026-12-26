@@ -1,7 +1,6 @@
 // The sequence is a second witness, independent of the reads: transcripts that the reads take for real show what the
 // reading frame of a real transcript looks like, and the others are judged by it.
 #pragma once
-#include "paths.hpp"
 #include "learn.hpp"
 
 namespace weft::rg {
@@ -28,19 +27,19 @@ class Frames {
             }
         }
     }
-    static array<float, N> look(const Genome& G, const Transcript& t) {
+    typedef array<Short, N> Known;
+    static Known look(const Genome& G, const Transcript& t) {
         string s;
         int last = 0;  // the bases up to the last intron
-        const int m = t.exon.size();
-        for (int i = 0; i < m; ++i) {
-            const Block& e = t.exon[t.strand ? m - 1 - i : i];
+        for (int i = 0; i < t.runs; ++i) {
+            const Block e = t.exon(i);
             last = s.size();
-            G.read(t.chrom, t.strand, t.strand ? -e.second : e.first, t.strand ? -e.first : e.second, s);
+            G.read(t.home->chrom, t.home->strand, e.first, e.second, s);
         }
         int at, n;
         bool open;
         longest(s, at, n, open);
-        array<float, N> x;
+        Known x;
         x[STOP] = last - (at + n);  // beyond 50 bases the transcript decays
         x[OPEN] = open;
         x[LEAD] = at;
@@ -49,21 +48,19 @@ class Frames {
 
   public:
     static void judge(const vector<Transcript*>& T, const Sample& S, int th) {
-        (void)th;
         const int n = T.size();
-        vector<array<float, N>> x(n);
+        vector<Known> x(n);
         vector<float> found(n);
         vector<u8> parts(n);
-        Sum all;
         for (int i = 0; i < n; ++i) {
-            const int c = T[i]->chrom;
-            parts[i] = part(S.chrom[c], S.size[c], T[i]->exon[0].first, T[i]->exon.back().second);
+            const Gene& g = *T[i]->home;
+            parts[i] = g.strand ? part(S.chrom[g.chrom], S.size[g.chrom], -T[i]->hi, -T[i]->lo)
+                                : part(S.chrom[g.chrom], S.size[g.chrom], T[i]->lo, T[i]->hi);
             found[i] = T[i]->p;
-            all += T[i]->p;
         }
-        const double mean = all / n;
-#pragma omp parallel for schedule(dynamic, 64) num_threads(th)
-        for (int i = 0; i < n; ++i) x[i] = look(S.G, *T[i]);
+        in_pieces(n, 64, th, [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i) x[i] = look(S.G, *T[i]);
+        });
         const Examples_<N> X(x, parts, vector<u8>(n, 0), 1, th);
         Learner_<N> learner(X);
         learner.fit(found, th);
@@ -71,13 +68,15 @@ class Frames {
             p = std::min(1 - 1e-4, std::max(1e-4, p));
             return std::log(p / (1 - p));
         };
-#pragma omp parallel for schedule(dynamic, 1024) num_threads(th)
-        for (int i = 0; i < n; ++i) {
-            if (!learner.has_train(0, parts[i])) continue;
-            float s = 0;
-            learner.unseen(x[i], parts[i], 0, &s);
-            T[i]->p = 1 / (1 + std::exp(-odds(T[i]->p) - s + odds(mean)));
-        }
+        vector<vector<float>> s;
+        learner.unseen(X.way[0], 0, learner.size(), s, th);
+        const auto& W = X.way[0];
+        for (int k = 0; k < Examples_<N>::FOLDS; ++k)
+            for (int i = W.at[k]; i < W.at[k + 1]; ++i) {
+                Transcript& t = *T[W.number[i]];
+                if (t.foreign) continue;  // of another kind than those that taught this
+                t.p = 1 / (1 + std::exp(-odds(t.p) - s[0][i] + learner.base(k)));  // what it adds to the base rate
+            }
         LOG("reading frames");
     }
 };

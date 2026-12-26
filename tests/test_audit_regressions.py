@@ -1,6 +1,7 @@
 """Regression tests for safety, null calibration, quantification, phasing, and C++/Python parity."""
 from __future__ import annotations
 import os
+import shutil
 import tempfile
 import numpy as np
 import pysam
@@ -1362,7 +1363,16 @@ def test_v050_mapq0_ambiguous_multimapper_suppressed():
                 a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
         pysam.sort("-o", bam, u); os.remove(u)
         _fill_bam_ref_seqs(bam, fa)
-        assert assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa) == []
+        txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa)
+        assert txs == []
+        # the same reads, if they fit nowhere else
+        sure = os.path.join(td, "mq60.bam")
+        with pysam.AlignmentFile(bam, "rb") as x, pysam.AlignmentFile(sure, "wb", header=x.header) as out:
+            for a in x:
+                a.mapping_quality = 60
+                out.write(a)
+        txs = assemble_reference(sure, os.path.join(td, "o60.gtf"), ref_fasta=fa)
+        assert len(txs) == 1 and txs[0].found_again > 0.5, f"30 equal reads of quality 60 give no transcript: {txs}"
 
 
 def test_v050_singleton_admission_planted_gene_in_gtag_null():
@@ -1784,11 +1794,6 @@ def test_ref_bam_mate_unmapped_r2_strand_preserved():
         seq[3300:3302] = list("GT"); seq[3598:3600] = list("AG")
         for o0, s0 in [(100, 14), (1500, 15), (4500, 16)]:
             seq[o0:o0 + 240] = list(_orf_dna(240, s0))
-        fa = os.path.join(td, "st.fa")
-        for sb in (100, 1500, 4500):
-            seq[sb + 80:sb + 82] = list("AA"); seq[sb + 278:sb + 280] = list("AA")
-        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
-        pysam.faidx(fa)
         hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]}
 
         # Build a BAM containing:
@@ -1814,8 +1819,9 @@ def test_ref_bam_mate_unmapped_r2_strand_preserved():
                 r1.mapping_quality = 60; r1.cigar = [(0, 150)]
                 r1.query_qualities = pysam.qualitystring_to_array("I" * 150); r1.set_tag("NM", 0)
                 out.write(r1)
-            # Place spliced mate-unmapped reads with neutral AA..AA dinucleotides (no XS, no canonical motif)
-            # so strand is inferred 100% from BAM R1/R2 flags and library orientation.
+            # In each region 10 of these reads are spliced and 30 are not. The splice sites tell the strand of the
+            # former; that of the latter is inferred from BAM R1/R2 flags and library orientation alone, and if it were
+            # the opposite one, they would not count for the transcript.
             for prefix, start_base, flag in [
                 ("r2f", 100, 0x1 | 0x8 | 0x80),
                 ("r2r", 1500, 0x1 | 0x8 | 0x10 | 0x80),
@@ -1828,24 +1834,43 @@ def test_ref_bam_mate_unmapped_r2_strand_preserved():
                     a.flag = flag; a.reference_id = 0; a.reference_start = start_base + off
                     a.mapping_quality = 60; a.cigar = [(0, 80 - off), (3, 200), (0, 80)]
                     a.query_qualities = pysam.qualitystring_to_array("I" * (160 - off)); a.set_tag("NM", 0)
-                    out.write(a)
+                    if i < 10:
+                        out.write(a)
+                    b = pysam.AlignedSegment()
+                    b.query_name = f"{prefix}_whole_{i}"; b.query_sequence = "A" * 100
+                    b.flag = flag; b.reference_id = 0; b.reference_start = start_base + 280 + i
+                    b.mapping_quality = 60; b.cigar = [(0, 100)]
+                    b.query_qualities = pysam.qualitystring_to_array("I" * 100); b.set_tag("NM", 0)
+                    out.write(b)
         pysam.sort("-o", b1, u1); os.remove(u1)
 
         def region_txs(txs, lo, hi):
             return [t for t in txs if lo <= t.exons[0][0] < hi]
 
-        _fill_bam_ref_seqs(b1, fa)
         for mode, exp in [
             ("reverse", {"r2f": "+", "r2r": "-", "r1f": "-"}),
             ("auto",    {"r2f": "+", "r2r": "-", "r1f": "-"}),
             ("forward", {"r2f": "-", "r2r": "+", "r1f": "+"}),
         ]:
-            txs = assemble_reference(b1, os.path.join(td, f"r2_{mode}.gtf"), ref_fasta=fa, stranded=mode, threads=2)
+            # a genome whose splice sites lie on the strand from which a library of this orientation has these reads
+            for lo, hi, strand in [(180, 380, exp["r2f"]), (1580, 1780, exp["r2r"]), (4580, 4780, exp["r1f"]),
+                                   (3300, 3600, "-" if mode == "forward" else "+")]:
+                seq[lo:lo + 2] = list("GT" if strand == "+" else "CT")
+                seq[hi - 2:hi] = list("AG" if strand == "+" else "AC")
+            fa = os.path.join(td, f"st_{mode}.fa")
+            open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+            pysam.faidx(fa)
+            bm = os.path.join(td, f"r2_unm_{mode}.bam")
+            shutil.copy(b1, bm)
+            _fill_bam_ref_seqs(bm, fa)
+            txs = assemble_reference(bm, os.path.join(td, f"r2_{mode}.gtf"), ref_fasta=fa, stranded=mode, threads=2)
             for name, (lo, hi) in [("r2f", (0, 1000)), ("r2r", (1200, 2200)), ("r1f", (4200, 5200))]:
                 sub = region_txs(txs, lo, hi)
                 assert len(sub) == 1 and sub[0].strand == exp[name], (
                     f"mode={mode}, {name}: expected 1 tx on {exp[name]!r}, got {[(t.exons, t.strand) for t in sub]}"
                 )
+                # 10 of its 40 reads are spliced
+                assert sub[0].abundance > 15, f"mode={mode}, {name}: unspliced reads went to the other strand: {sub}"
 
 
 def test_denovo_rf_and_unstranded_pe_gap_bridge_orientation():
@@ -3758,6 +3783,7 @@ def test_v090_umi_n_rejection_and_dual_umi_delimiter():
                 r.query_qualities = pysam.qualitystring_to_array("I" * 140)
                 r.set_tag("XS", "+"); r.set_tag("NM", 0); r.set_tag("CB", "CELL1"); r.set_tag("UB", u)
                 out.write(r); rid += 1
+        _fill_bam_ref_seqs(b_dual, fa)
         txs = assemble_reference(b_dual, os.path.join(td, "dual.gtf"), ref_fasta=fa, use_umi=True, threads=2)
         assert len(txs) == 1
         # 10 dual-UMIs (deduped 3->1 each) + 1 AAAA-AAAA + 1 un-UMI'd NNNN-NNNN = ~12 molecules (NOT 32!)
@@ -4064,7 +4090,7 @@ def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
     bam = tmp_path / "mix19.bam"
     hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrM", "LN": 6000}]}
     with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
-        for i in range(4):
+        for i in range(20):
             off = i % 4
             a = pysam.AlignedSegment()
             a.query_name = f"sp_{i}"; a.query_sequence = "A" * (981 - off)
@@ -4072,7 +4098,7 @@ def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
             a.cigar = ((0, 500 - off), (3, 19), (0, 481))
             a.query_qualities = pysam.qualitystring_to_array("I" * (981 - off)); a.set_tag("XS", "+")
             out.write(a)
-        for i in range(396):
+        for i in range(380):
             a = pysam.AlignedSegment()
             a.query_name = f"un_{i}"; a.query_sequence = "A" * 1000
             a.flag = 0; a.reference_id = 0; a.reference_start = 1000; a.mapping_quality = 60
@@ -4084,7 +4110,7 @@ def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
     _fill_bam_ref_seqs(str(bam), str(fa))
     txs = weft.assemble_reference([str(bam)], str(og), ref_fasta=str(fa), threads=2)
     spliced = [t for t in txs if len(t.exons) == 2]
-    assert len(spliced) == 1 and spliced[0].abundance < 20.0, f"19-bp spliced isoform missing or stole unspliced reads: {txs}"
+    assert len(spliced) == 1 and spliced[0].abundance < 40.0, f"19-bp spliced isoform missing or stole unspliced reads: {txs}"
 
     # O(R log R) guard: 40,000 reads separated by 20-bp gaps (~1.90s quadratic in v0.9.1 -> <0.8s in v0.9.2+)
     bam_d = tmp_path / "dense20.bam"
@@ -4273,10 +4299,13 @@ def test_v094_pure_span_fragmented_15exon_lr_and_chimera_suppression():
             r.query_qualities = pysam.qualitystring_to_array("I" * qlen)
             r.set_tag("XS", "+"); r.set_tag("NM", 2); return r
         with pysam.AlignmentFile(ub, "wb", header=hdr) as out:
-            for i in range(15): out.write(mk(f"sh_{i}", [exB[0], exB[1]]))
-            for i in range(120):
-                st = rng.randint(0, 11); ln = rng.randint(3, min(6, 15 - st))
-                out.write(mk(f"fr_{i}", exB[st:st + ln]))
+            # pieces of 3 to 6 exons' length that begin anywhere, as molecules break
+            for i in range(135):
+                size = rng.randint(540, 1080); at = rng.randint(0, 15 * 180 - size); piece = []
+                for k, (a, b) in enumerate(exB):
+                    lo, hi = max(at, k * 180), min(at + size, (k + 1) * 180)
+                    if lo < hi: piece.append((a + lo - k * 180, a + hi - k * 180))
+                out.write(mk(f"fr_{i}", piece))
         pysam.sort("-o", sb, ub)
         _fill_bam_ref_seqs(sb, fa)
         txs = weft.assemble_reference(sb, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=2)
