@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import numpy as np
 import pysam
 import pytest
 
@@ -10,18 +11,32 @@ import weft
 from weft.cli import main as cli_main
 
 
+def _seq_from_cigar(genome: str, start: int, cigar: list[tuple[int, int]]) -> str:
+    pos = start
+    parts = []
+    for op, ln in cigar:
+        if op in (0, 7, 8):
+            parts.append(genome[pos:pos + ln])
+            pos += ln
+        elif op in (2, 3):
+            pos += ln
+    return "".join(parts)
+
+
 def _write_synthetic_spliced_bam(bam_path: str, ref_fa: str):
     """Create a real coordinate-sorted BAM + FASTA with 2 distinct spliced isoforms + 1 intronic noise read."""
     # Construct a 3,000 bp chromosome with canonical GT-AG splice sites at exons:
     #   Exon 1: [100, 300), Exon 2 (cassette): [600, 800), Exon 3: [1200, 1500)
-    seq = list("A" * 3000)
+    rng = np.random.default_rng(101)
+    seq = list("".join(rng.choice(list("ACGT"), size=3000)))
     # Place canonical GT-AG introns: [300, 600), [800, 1200), [300, 1200)
     for d in (300, 800):
         seq[d:d + 2] = list("GT")
     for a in (600, 1200):
         seq[a - 2:a] = list("AG")
+    gstr = "".join(seq)
     with open(ref_fa, "w") as f:
-        f.write(">chr1\n" + "".join(seq) + "\n")
+        f.write(">chr1\n" + gstr + "\n")
     pysam.faidx(ref_fa)
 
     header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
@@ -32,13 +47,14 @@ def _write_synthetic_spliced_bam(bam_path: str, ref_fa: str):
             off = i % 10
             a = pysam.AlignedSegment()
             a.query_name = f"isoA_{i}"
-            a.query_sequence = "A" * (700 - off)
+            cig = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 300)]
+            a.query_sequence = _seq_from_cigar(gstr, 100 + off, cig)
             a.flag = 0
             a.reference_id = 0
             a.reference_start = 100 + off
             a.mapping_quality = 60
-            a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 300)]
-            a.query_qualities = pysam.qualitystring_to_array("I" * (700 - off))
+            a.cigar = cig
+            a.query_qualities = pysam.qualitystring_to_array("I" * len(a.query_sequence))
             a.set_tag("XS", "+")
             a.set_tag("NM", 0)
             out.write(a)
@@ -47,13 +63,14 @@ def _write_synthetic_spliced_bam(bam_path: str, ref_fa: str):
             off = i % 10
             a = pysam.AlignedSegment()
             a.query_name = f"isoB_{i}"
-            a.query_sequence = "A" * (500 - off)
+            cig = [(0, 200 - off), (3, 900), (0, 300)]
+            a.query_sequence = _seq_from_cigar(gstr, 100 + off, cig)
             a.flag = 0
             a.reference_id = 0
             a.reference_start = 100 + off
             a.mapping_quality = 60
-            a.cigar = [(0, 200 - off), (3, 900), (0, 300)]
-            a.query_qualities = pysam.qualitystring_to_array("I" * (500 - off))
+            a.cigar = cig
+            a.query_qualities = pysam.qualitystring_to_array("I" * len(a.query_sequence))
             a.set_tag("XS", "+")
             a.set_tag("NM", 0)
             out.write(a)
@@ -99,13 +116,15 @@ def test_ref_guided_strand_symmetry_minus_strand():
         ref = os.path.join(td, "ref.fa")
         gtf = os.path.join(td, "out.gtf")
         # Minus-strand canonical introns have CT-AC on + genomic strand!
-        seq = list("A" * 3000)
+        rng = np.random.default_rng(102)
+        seq = list("".join(rng.choice(list("ACGT"), size=3000)))
         for d in (300, 800):
             seq[d:d + 2] = list("CT")
         for a in (600, 1200):
             seq[a - 2:a] = list("AC")
+        gstr = "".join(seq)
         with open(ref, "w") as f:
-            f.write(">chr1\n" + "".join(seq) + "\n")
+            f.write(">chr1\n" + gstr + "\n")
         pysam.faidx(ref)
 
         header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
@@ -115,13 +134,14 @@ def test_ref_guided_strand_symmetry_minus_strand():
                 off = i % 10
                 a = pysam.AlignedSegment()
                 a.query_name = f"m_{i}"
-                a.query_sequence = "A" * (700 - off)
+                cig = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 300)]
+                a.query_sequence = _seq_from_cigar(gstr, 100 + off, cig)
                 a.flag = 16
                 a.reference_id = 0
                 a.reference_start = 100 + off
                 a.mapping_quality = 60
-                a.cigar = [(0, 200 - off), (3, 300), (0, 200), (3, 400), (0, 300)]
-                a.query_qualities = pysam.qualitystring_to_array("I" * (700 - off))
+                a.cigar = cig
+                a.query_qualities = pysam.qualitystring_to_array("I" * len(a.query_sequence))
                 a.set_tag("XS", "-")
                 a.set_tag("NM", 0)
                 out.write(a)

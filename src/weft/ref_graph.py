@@ -1,9 +1,9 @@
-"""Reference-guided splice-graph assembler: single unified C++20/OpenMP streaming BAM engine.
+"""Reference-guided isoform assembler: unified self-calibrated C++20/OpenMP engine.
 
-All BAM, SAM, CRAM, hybrid, annotation-guided (-G), and 10x single-cell (--umi / --cell-matrix)
-inputs execute the exact same streaming C++20/OpenMP front-end (`weft_bam_ref.hpp`) -> unified
-`solve_locus_internal` core, eliminating front-end drift and capping memory to O(batch) regardless
-of total alignment count.
+All BAM, SAM, CRAM, short-read, long-read, hybrid, annotation-guided (-G), and single-cell
+(--umi / --cell-matrix) inputs execute the single unified C++20/OpenMP engine in
+`src/weft/csrc/ref_guided/`, with parallel BGZF decompression, splice/exon/end/ORF calibration,
+7-way Walsh half-split replicability learning, joint EM quantification, and cross-cell bridge phasing.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class AssembledTranscript:
     phasing_certified: bool
     n_unphased_bridges: int
     cross_cell_phased: bool = False
+    found_again: float = 1.0
 
 
 def _is_binary_bam(path: str) -> bool:
@@ -71,6 +72,7 @@ def _parse_gtf_transcripts(gtf_path: str) -> List[AssembledTranscript]:
                     phasing_certified=(attrs.get("phasing_certified", "true") == "true"),
                     n_unphased_bridges=int(attrs.get("unphased_bridges", "0")),
                     cross_cell_phased=(attrs.get("cross_cell_phased", "false") == "true"),
+                    found_again=float(attrs.get("found_again", "1.0")),
                 )
                 tx_map[tid] = tx
                 tx_order.append(tid)
@@ -105,13 +107,13 @@ def assemble_reference(
     out_gtf : str
         Output GTF path.
     ref_fasta : str, optional
-        Reference genome FASTA (indexed on demand via `.fai`, zero full-genome RAM).
+        Reference genome FASTA (plain or gzipped; chromosomes loaded lazily on demand).
     out_fasta : str, optional
         Optional output transcript FASTA (requires `ref_fasta`).
     stranded : {"auto", "forward", "reverse", "unstranded"}
         Library strandedness (default `"auto"`).
     use_umi : bool
-        Enable native C++ Hamming-1 UMI consensus collapse & cross-cell NNLS phasing.
+        Enable native C++ exact + Hamming-1 splice-compatible UMI collapse and cross-cell bridge phasing.
     umi_tag, cb_tag : str
         BAM tags for UMI and cell barcode (default `"UB"`, `"CB"`).
     guide_gtf : str, optional
@@ -119,7 +121,7 @@ def assemble_reference(
     out_cell_matrix : str, optional
         Optional output TSV path for sparse per-cell isoform counts (`CB`, `transcript_id`, `gene_id`, `count`).
     backend : str
-        Kept for API compatibility (`"auto"` / `"cpp"` / `"python"` all execute the unified C++20 streaming front-end).
+        Kept for API compatibility (`"auto"` / `"cpp"` / `"python"` all execute the unified C++20 reference-guided engine).
     threads : int
         OpenMP thread count (`0` = all available cores).
     """

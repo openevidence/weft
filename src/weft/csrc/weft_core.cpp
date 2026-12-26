@@ -1011,6 +1011,362 @@ static std::vector<int> detect_unphased_bridges(
 // ---------------------------------------------------------------------------
 // 7. Unified Core Locus Solver (ONE mathematical core for Ref-Guided & De Novo!)
 // ---------------------------------------------------------------------------
+
+static bool phase_bridge_cross_cell_matrix(
+    const std::vector<std::vector<double>>& X,
+    const std::vector<std::vector<double>>& Y,
+    const std::vector<uint32_t>& cell_ids,
+    double alpha_bonf,
+    std::vector<std::vector<double>>& M_best
+) {
+    const int nv = static_cast<int>(X.size());
+    if (nv < 5) return false;
+    const int Dp = static_cast<int>(X[0].size());
+    const int Ds = static_cast<int>(Y[0].size());
+    if (Dp < 2 || Ds < 2) return false;
+    std::vector<double> np_c(nv, 0.0), ns_c(nv, 0.0);
+    std::vector<double> p_bar(Dp, 0.0), q_bar(Ds, 0.0);
+    double tot_p = 0.0, tot_q = 0.0;
+    for (int i = 0; i < nv; ++i) {
+        for (int j = 0; j < Dp; ++j) { np_c[i] += X[i][j]; p_bar[j] += X[i][j]; }
+        for (int k = 0; k < Ds; ++k) { ns_c[i] += Y[i][k]; q_bar[k] += Y[i][k]; }
+        tot_p += np_c[i]; tot_q += ns_c[i];
+    }
+    for (int j = 0; j < Dp; ++j) p_bar[j] /= std::max(tot_p, 1.0);
+    for (int k = 0; k < Ds; ++k) q_bar[k] /= std::max(tot_q, 1.0);
+    int nz_p = 0, nz_q = 0;
+    for (int j = 0; j < Dp; ++j) if (p_bar[j] > 1e-4) ++nz_p;
+    for (int k = 0; k < Ds; ++k) if (q_bar[k] > 1e-4) ++nz_q;
+    if (nz_p < 2 || nz_q < 2) return false;
+    M_best.clear();
+                // Depth-stratified exchangeable permutation on centered cell proportions (immune to heavy-tailed depth heterogeneity!)
+                std::vector<std::vector<double>> Xc(nv, std::vector<double>(Dp, 0.0));
+                std::vector<std::vector<double>> Yc(nv, std::vector<double>(Ds, 0.0));
+                std::vector<double> p_mean_c(Dp, 0.0), q_mean_c(Ds, 0.0);
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) p_mean_c[j] += X[i][j] / np_c[i];
+                    for (int k = 0; k < Ds; ++k) q_mean_c[k] += Y[i][k] / ns_c[i];
+                }
+                for (int j = 0; j < Dp; ++j) p_mean_c[j] /= nv;
+                for (int k = 0; k < Ds; ++k) q_mean_c[k] /= nv;
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) Xc[i][j] = (X[i][j] / np_c[i]) - p_mean_c[j];
+                    for (int k = 0; k < Ds; ++k) Yc[i][k] = (Y[i][k] / ns_c[i]) - q_mean_c[k];
+                }
+                // Group cells into contiguous matched-depth strata so Y_i rows are exchangeable within each stratum.
+                // Tie-break equal-depth cells with a bijective hash of cell_id so sequentially interned BAM cell IDs
+                // (ordered by first-seen 5' exon coordinate) are not grouped by upstream isoform into separate strata.
+                std::vector<int> depth_ord(nv);
+                std::iota(depth_ord.begin(), depth_ord.end(), 0);
+                auto mix_cid = [&](int idx) -> uint64_t {
+                    uint64_t z = static_cast<uint64_t>(cell_ids[idx]) + 0x9e3779b97f4a7c15ULL;
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                    return z ^ (z >> 31);
+                };
+                std::sort(depth_ord.begin(), depth_ord.end(), [&](int a, int c) {
+                    double da = np_c[a] + ns_c[a], dc = np_c[c] + ns_c[c];
+                    if (da != dc) return da < dc;
+                    double ma = std::min(np_c[a], ns_c[a]), mc = std::min(np_c[c], ns_c[c]);
+                    if (ma != mc) return ma < mc;
+                    return mix_cid(a) < mix_cid(c);
+                });
+                int strata_sz = (nv < 8) ? nv : std::min(16, std::max(4, nv / 8));
+                std::vector<std::pair<int, int>> strata;
+                for (int st = 0; st < nv; st += strata_sz) {
+                    int en = std::min(nv, st + strata_sz);
+                    if (!strata.empty() && en - st < 4) strata.back().second = en;
+                    else strata.push_back({st, en});
+                }
+                // Exact zero-RNG stratified cross-cell covariance test (works cleanly for nv = 5..100,000):
+                // (1) When total stratified permutations prod(m_s!) <= 40,320 (covers nv = 5..10), enumerates ALL
+                //     stratified permutations exactly via std::next_permutation (exact distribution-free p-value, 0 RNG).
+                // (2) Above 40,320 permutations, matches exact Kazi-Aoual (1995) 4th-moment distribution-free
+                //     stratified permutation mean and variance (with exact cell-leverage kurtosis dX, dY) to Beta(a, b)
+                //     on R^2 = T / M_T and evaluates regularized incomplete beta upper tail I_{1 - R^2}(b, a).
+                auto betainc_reg = [](double a, double b, double x) -> double {
+                    if (x <= 0.0) return 0.0;
+                    if (x >= 1.0) return 1.0;
+                    auto betacf = [](double aa, double bb, double xx) -> double {
+                        constexpr int MAXIT = 200;
+                        constexpr double EPS = 3e-14, FPMIN = 1e-30;
+                        double qab = aa + bb, qap = aa + 1.0, qam = aa - 1.0;
+                        double c = 1.0, d = 1.0 - qab * xx / qap;
+                        if (std::fabs(d) < FPMIN) d = FPMIN;
+                        d = 1.0 / d;
+                        double h = d;
+                        for (int m = 1; m <= MAXIT; ++m) {
+                            int m2 = 2 * m;
+                            double dm = static_cast<double>(m);
+                            double num1 = dm * (bb - dm) * xx / ((qam + m2) * (aa + m2));
+                            d = 1.0 + num1 * d; if (std::fabs(d) < FPMIN) d = FPMIN;
+                            c = 1.0 + num1 / c; if (std::fabs(c) < FPMIN) c = FPMIN;
+                            d = 1.0 / d; h *= d * c;
+                            double num2 = -(aa + dm) * (qab + dm) * xx / ((aa + m2) * (qap + m2));
+                            d = 1.0 + num2 * d; if (std::fabs(d) < FPMIN) d = FPMIN;
+                            c = 1.0 + num2 / c; if (std::fabs(c) < FPMIN) c = FPMIN;
+                            d = 1.0 / d;
+                            double del = d * c; h *= del;
+                            if (std::fabs(del - 1.0) < EPS) break;
+                        }
+                        return h;
+                    };
+                    double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) + a * std::log(x) + b * std::log(1.0 - x));
+                    if (x < (a + 1.0) / (a + b + 2.0)) return std::max(0.0, std::min(1.0, bt * betacf(a, b, x) / a));
+                    return std::max(0.0, std::min(1.0, 1.0 - bt * betacf(b, a, 1.0 - x) / b));
+                };
+
+                int n_st = static_cast<int>(strata.size());
+                uint64_t total_exact_perms = 1;
+                for (int si = 0; si < n_st; ++si) {
+                    int ms = strata[si].second - strata[si].first;
+                    if (ms > 8) { total_exact_perms = 100000ULL; break; }
+                    uint64_t f = 1;
+                    for (int k = 2; k <= ms; ++k) f *= static_cast<uint64_t>(k);
+                    if (total_exact_perms > 40320ULL / f) { total_exact_perms = 100000ULL; break; }
+                    total_exact_perms *= f;
+                }
+
+                double p_val = 1.0;
+                if (total_exact_perms <= 40320ULL) {
+                    // Exact complete stratified permutation enumeration (0 RNG, 100% exact even under single-cell outliers!)
+                    auto eval_stat = [&](const std::vector<int>& perm_v) -> double {
+                        double s2 = 0.0;
+                        for (int j = 0; j < Dp; ++j) {
+                            for (int k = 0; k < Ds; ++k) {
+                                double c = 0.0;
+                                for (int i = 0; i < nv; ++i) c += Xc[i][j] * Yc[perm_v[i]][k];
+                                s2 += c * c;
+                            }
+                        }
+                        return s2;
+                    };
+                    std::vector<int> id_p(nv);
+                    std::iota(id_p.begin(), id_p.end(), 0);
+                    double obs_s = eval_stat(id_p);
+                    if (obs_s > 1e-18) {
+                        std::vector<std::vector<int>> st_ords(n_st);
+                        for (int si = 0; si < n_st; ++si) {
+                            int st = strata[si].first, en = strata[si].second;
+                            for (int idx = st; idx < en; ++idx) st_ords[si].push_back(depth_ord[idx]);
+                            std::sort(st_ords[si].begin(), st_ords[si].end());
+                        }
+                        std::vector<int> perm_v(nv, 0);
+                        uint64_t exceed = 0, total_c = 0;
+                        auto rec_enum = [&](auto& self, int si) -> void {
+                            if (si == n_st) {
+                                ++total_c;
+                                if (eval_stat(perm_v) >= obs_s - 1e-12) ++exceed;
+                                return;
+                            }
+                            int st = strata[si].first, en = strata[si].second;
+                            auto& vec = st_ords[si];
+                            do {
+                                for (int idx = st; idx < en; ++idx) perm_v[depth_ord[idx]] = vec[idx - st];
+                                self(self, si + 1);
+                            } while (std::next_permutation(vec.begin(), vec.end()));
+                        };
+                        rec_enum(rec_enum, 0);
+                        p_val = (total_c > 0) ? (static_cast<double>(exceed) / static_cast<double>(total_c)) : 1.0;
+                    }
+                } else {
+                    // Exact Kazi-Aoual (1995) 4th-moment stratified permutation mean & variance + bounded Beta tail
+                    std::vector<std::vector<double>> A_st(n_st, std::vector<double>(Dp * Dp, 0.0));
+                    std::vector<std::vector<double>> B_st(n_st, std::vector<double>(Ds * Ds, 0.0));
+                    std::vector<double> dX_st(n_st, 0.0), dY_st(n_st, 0.0), m_st(n_st, 0.0);
+                    std::vector<double> C_obs(Dp * Ds, 0.0);
+                    for (int si = 0; si < n_st; ++si) {
+                        int st = strata[si].first, en = strata[si].second;
+                        int ms = en - st;
+                        if (ms < 2) continue;
+                        m_st[si] = static_cast<double>(ms);
+                        std::vector<double> mx(Dp, 0.0), my(Ds, 0.0);
+                        for (int idx = st; idx < en; ++idx) {
+                            int i = depth_ord[idx];
+                            for (int j = 0; j < Dp; ++j) mx[j] += Xc[i][j];
+                            for (int k = 0; k < Ds; ++k) my[k] += Yc[i][k];
+                        }
+                        for (int j = 0; j < Dp; ++j) mx[j] /= static_cast<double>(ms);
+                        for (int k = 0; k < Ds; ++k) my[k] /= static_cast<double>(ms);
+                        for (int idx = st; idx < en; ++idx) {
+                            int i = depth_ord[idx];
+                            double rx2 = 0.0, ry2 = 0.0;
+                            for (int j = 0; j < Dp; ++j) {
+                                double xij = Xc[i][j] - mx[j];
+                                rx2 += xij * xij;
+                                for (int j2 = 0; j2 < Dp; ++j2) A_st[si][j * Dp + j2] += xij * (Xc[i][j2] - mx[j2]);
+                                for (int k = 0; k < Ds; ++k) C_obs[j * Ds + k] += xij * (Yc[i][k] - my[k]);
+                            }
+                            for (int k = 0; k < Ds; ++k) {
+                                double yik = Yc[i][k] - my[k];
+                                ry2 += yik * yik;
+                                for (int k2 = 0; k2 < Ds; ++k2) B_st[si][k * Ds + k2] += yik * (Yc[i][k2] - my[k2]);
+                            }
+                            dX_st[si] += rx2 * rx2;
+                            dY_st[si] += ry2 * ry2;
+                        }
+                    }
+                    double obs_stat = 0.0;
+                    for (double v : C_obs) obs_stat += v * v;
+                    double M_sqrt = 0.0, mu_T = 0.0, var_T = 0.0;
+                    for (int s1 = 0; s1 < n_st; ++s1) {
+                        if (m_st[s1] < 2.0) continue;
+                        double m1 = m_st[s1], df1 = m1 - 1.0;
+                        double A1 = 0.0, B1 = 0.0, A2 = 0.0, B2 = 0.0;
+                        for (int j = 0; j < Dp; ++j) A1 += A_st[s1][j * Dp + j];
+                        for (int k = 0; k < Ds; ++k) B1 += B_st[s1][k * Ds + k];
+                        for (int j = 0; j < Dp * Dp; ++j) A2 += A_st[s1][j] * A_st[s1][j];
+                        for (int k = 0; k < Ds * Ds; ++k) B2 += B_st[s1][k] * B_st[s1][k];
+                        M_sqrt += std::sqrt(std::sqrt(A2) * std::sqrt(B2));
+                        mu_T += (A1 * B1) / df1;
+                        if (m1 >= 4.0) {
+                            double t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m1 + 1.0) * (m1 - 2.0));
+                            double t2 = (m1 * (m1 + 1.0) * dX_st[s1] - df1 * (A1 * A1 + 2.0 * A2)) *
+                                        (m1 * (m1 + 1.0) * dY_st[s1] - df1 * (B1 * B1 + 2.0 * B2)) /
+                                        (m1 * df1 * (m1 + 1.0) * (m1 - 2.0) * (m1 - 3.0));
+                            var_T += std::max(0.0, t1 + t2);
+                        } else if (m1 >= 3.0) {
+                            var_T += 0.5 * (A2 * B2) / (df1 * df1);
+                        }
+                        for (int s2 = s1 + 1; s2 < n_st; ++s2) {
+                            if (m_st[s2] < 2.0) continue;
+                            double df2 = m_st[s2] - 1.0;
+                            double trAA = 0.0, trBB = 0.0;
+                            for (int j = 0; j < Dp * Dp; ++j) trAA += A_st[s1][j] * A_st[s2][j];
+                            for (int k = 0; k < Ds * Ds; ++k) trBB += B_st[s1][k] * B_st[s2][k];
+                            var_T += 4.0 * (trAA * trBB) / (df1 * df2);
+                        }
+                    }
+                    double M_T = M_sqrt * M_sqrt;
+                    if (M_T > 1e-24 && obs_stat > 0.0) {
+                        double R2 = std::max(0.0, std::min(1.0, obs_stat / M_T));
+                        double mu_R = mu_T / M_T;
+                        double var_R = var_T / (M_T * M_T);
+                        if (mu_R <= 1e-12 || mu_R >= 1.0 - 1e-12 || var_R <= 1e-18) {
+                            p_val = (R2 > mu_R + 1e-9) ? 0.0 : 1.0;
+                        } else {
+                            var_R = std::min(var_R, 0.99 * mu_R * (1.0 - mu_R));
+                            double ab = (mu_R * (1.0 - mu_R) / var_R) - 1.0;
+                            double a_b = std::max(1e-3, mu_R * ab);
+                            double b_b = std::max(1e-3, (1.0 - mu_R) * ab);
+                            p_val = betainc_reg(b_b, a_b, std::max(0.0, 1.0 - R2));
+                        }
+                    }
+                }
+                if (p_val > alpha_bonf) { return false; }
+
+                // Joint Poisson-Multinomial EM fitting row-stochastic M (multi-start: identity, shifted, uniform)
+                auto run_pm_em = [&](const std::vector<std::vector<double>>& M_init, std::vector<std::vector<double>>& M_out) -> double {
+                    M_out = M_init;
+                    std::vector<std::vector<double>> P_c(nv, std::vector<double>(Dp, 0.0));
+                    for (int i = 0; i < nv; ++i) {
+                        for (int j = 0; j < Dp; ++j) P_c[i][j] = (X[i][j] + 0.01) / (np_c[i] + 0.01 * Dp);
+                    }
+                    std::vector<double> q_hat(Ds, 0.0);
+                    double ll = -1e18;
+                    for (int it = 0; it < 30; ++it) {
+                        std::vector<std::vector<double>> M_num(Dp, std::vector<double>(Ds, 1e-4));
+                        double new_ll = 0.0;
+                        for (int i = 0; i < nv; ++i) {
+                            for (int k = 0; k < Ds; ++k) {
+                                double s_qk = 1e-12;
+                                for (int j = 0; j < Dp; ++j) s_qk += P_c[i][j] * M_out[j][k];
+                                q_hat[k] = s_qk;
+                                if (Y[i][k] > 0.0) new_ll += Y[i][k] * std::log(s_qk);
+                            }
+                            for (int j = 0; j < Dp; ++j) {
+                                if (X[i][j] > 0.0) new_ll += X[i][j] * std::log(std::max(P_c[i][j], 1e-12));
+                            }
+                            double denom_p = np_c[i] + ns_c[i] + 1e-4 * Dp;
+                            for (int j = 0; j < Dp; ++j) {
+                                double add_y = 0.0;
+                                for (int k = 0; k < Ds; ++k) {
+                                    if (Y[i][k] <= 0.0) continue;
+                                    double r_cjk = (P_c[i][j] * M_out[j][k]) / q_hat[k];
+                                    double y_r = Y[i][k] * r_cjk;
+                                    add_y += y_r;
+                                    M_num[j][k] += y_r;
+                                }
+                                P_c[i][j] = (X[i][j] + add_y + 1e-4) / denom_p;
+                            }
+                        }
+                        for (int j = 0; j < Dp; ++j) {
+                            double rs = 0.0;
+                            for (int k = 0; k < Ds; ++k) rs += M_num[j][k];
+                            for (int k = 0; k < Ds; ++k) M_out[j][k] = M_num[j][k] / std::max(rs, 1e-12);
+                        }
+                        if (it > 3 && std::abs(new_ll - ll) < 1e-5) { ll = new_ll; break; }
+                        ll = new_ll;
+                    }
+                    return ll;
+                };
+
+                // Strictly nested conditional multinomial LLR on Y given fixed Jeffreys-smoothed p_hat(X)
+                // (never refits per-cell P_c on Y, eliminating incidental-parameter inflation on nulls)
+                std::vector<std::vector<double>> P_fix(nv, std::vector<double>(Dp, 0.0));
+                for (int i = 0; i < nv; ++i) {
+                    for (int j = 0; j < Dp; ++j) P_fix[i][j] = (X[i][j] + 0.5) / (np_c[i] + 0.5 * Dp);
+                }
+                double ll_y_null = 0.0;
+                for (int i = 0; i < nv; ++i)
+                    for (int k = 0; k < Ds; ++k)
+                        if (Y[i][k] > 0.0) ll_y_null += Y[i][k] * std::log(std::max(q_bar[k], 1e-12));
+                std::vector<std::vector<double>> M_nest(Dp, std::vector<double>(Ds, 0.0));
+                for (int j = 0; j < Dp; ++j) for (int k = 0; k < Ds; ++k) M_nest[j][k] = q_bar[k];
+                double ll_y_alt = ll_y_null;
+                for (int it = 0; it < 25; ++it) {
+                    std::vector<std::vector<double>> Mn(Dp, std::vector<double>(Ds, 1e-4));
+                    for (int i = 0; i < nv; ++i) {
+                        for (int k = 0; k < Ds; ++k) {
+                            if (Y[i][k] <= 0.0) continue;
+                            double qk = 1e-12;
+                            for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
+                            for (int j = 0; j < Dp; ++j) Mn[j][k] += Y[i][k] * (P_fix[i][j] * M_nest[j][k]) / qk;
+                        }
+                    }
+                    for (int j = 0; j < Dp; ++j) {
+                        double rs = 0.0; for (int k = 0; k < Ds; ++k) rs += Mn[j][k];
+                        for (int k = 0; k < Ds; ++k) M_nest[j][k] = Mn[j][k] / std::max(rs, 1e-12);
+                    }
+                    double nll_y = 0.0;
+                    for (int i = 0; i < nv; ++i)
+                        for (int k = 0; k < Ds; ++k)
+                            if (Y[i][k] > 0.0) {
+                                double qk = 1e-12;
+                                for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
+                                nll_y += Y[i][k] * std::log(qk);
+                            }
+                    if (it > 2 && std::abs(nll_y - ll_y_alt) < 1e-5) { ll_y_alt = nll_y; break; }
+                    ll_y_alt = nll_y;
+                }
+                double bic_pen = 0.5 * static_cast<double>((Dp - 1) * (Ds - 1)) * std::log(std::max(tot_q, 2.0));
+                if (ll_y_alt - ll_y_null <= bic_pen) { return false; }
+
+                M_best.clear();
+                double ll_best = -1e18;
+                int n_starts = std::min(std::max(Dp, Ds) + 1, 5);
+                for (int st = 0; st < n_starts; ++st) {
+                    std::vector<std::vector<double>> Mi(Dp, std::vector<double>(Ds, 0.1 / Ds));
+                    for (int j = 0; j < Dp; ++j) {
+                        if (st < std::max(Dp, Ds)) {
+                            Mi[j][(j + st) % Ds] += 0.9;
+                        } else {
+                            for (int k = 0; k < Ds; ++k) Mi[j][k] = q_bar[k];
+                        }
+                        double rs = 0.0;
+                        for (int k = 0; k < Ds; ++k) rs += Mi[j][k];
+                        for (int k = 0; k < Ds; ++k) Mi[j][k] /= rs;
+                    }
+                    std::vector<std::vector<double>> Mo;
+                    double l = run_pm_em(Mi, Mo);
+                    if (l > ll_best) { ll_best = l; M_best = std::move(Mo); }
+                }
+
+                (void)ll_best;
+
+    return !M_best.empty();
+}
+
 static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::vector<MEU>& meus_raw) {
     LocusSolution sol;
     if (dag_raw.n_nodes <= 0 || meus_raw.empty()) return sol;
@@ -1709,346 +2065,18 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
 
                 std::vector<std::vector<double>> X(nv, std::vector<double>(Dp, 0.0));
                 std::vector<std::vector<double>> Y(nv, std::vector<double>(Ds, 0.0));
-                std::vector<double> np_c(nv, 0.0), ns_c(nv, 0.0);
-                std::vector<double> p_bar(Dp, 0.0), q_bar(Ds, 0.0);
-                double tot_p = 0.0, tot_q = 0.0;
+                std::vector<uint32_t> vcell_ids(nv);
                 for (int i = 0; i < nv; ++i) {
                     int ci = vcells[i];
-                    for (int j = 0; j < Dp; ++j) { X[i][j] = pre_c[ci][j]; np_c[i] += X[i][j]; p_bar[j] += X[i][j]; }
-                    for (int k = 0; k < Ds; ++k) { Y[i][k] = suf_c[ci][k]; ns_c[i] += Y[i][k]; q_bar[k] += Y[i][k]; }
-                    tot_p += np_c[i]; tot_q += ns_c[i];
+                    vcell_ids[i] = idx_to_cid[ci];
+                    for (int j = 0; j < Dp; ++j) X[i][j] = pre_c[ci][j];
+                    for (int k = 0; k < Ds; ++k) Y[i][k] = suf_c[ci][k];
                 }
-                for (int j = 0; j < Dp; ++j) p_bar[j] /= std::max(tot_p, 1.0);
-                for (int k = 0; k < Ds; ++k) q_bar[k] /= std::max(tot_q, 1.0);
-                int nz_p = 0, nz_q = 0;
-                for (int j = 0; j < Dp; ++j) if (p_bar[j] > 1e-4) ++nz_p;
-                for (int k = 0; k < Ds; ++k) if (q_bar[k] > 1e-4) ++nz_q;
-                if (nz_p < 2 || nz_q < 2) { still_unphased.push_back(b); continue; }
-
-                // Depth-stratified exchangeable permutation on centered cell proportions (immune to heavy-tailed depth heterogeneity!)
-                std::vector<std::vector<double>> Xc(nv, std::vector<double>(Dp, 0.0));
-                std::vector<std::vector<double>> Yc(nv, std::vector<double>(Ds, 0.0));
-                std::vector<double> p_mean_c(Dp, 0.0), q_mean_c(Ds, 0.0);
-                for (int i = 0; i < nv; ++i) {
-                    for (int j = 0; j < Dp; ++j) p_mean_c[j] += X[i][j] / np_c[i];
-                    for (int k = 0; k < Ds; ++k) q_mean_c[k] += Y[i][k] / ns_c[i];
-                }
-                for (int j = 0; j < Dp; ++j) p_mean_c[j] /= nv;
-                for (int k = 0; k < Ds; ++k) q_mean_c[k] /= nv;
-                for (int i = 0; i < nv; ++i) {
-                    for (int j = 0; j < Dp; ++j) Xc[i][j] = (X[i][j] / np_c[i]) - p_mean_c[j];
-                    for (int k = 0; k < Ds; ++k) Yc[i][k] = (Y[i][k] / ns_c[i]) - q_mean_c[k];
-                }
-                // Group cells into contiguous matched-depth strata so Y_i rows are exchangeable within each stratum.
-                // Tie-break equal-depth cells with a bijective hash of cell_id so sequentially interned BAM cell IDs
-                // (ordered by first-seen 5' exon coordinate) are not grouped by upstream isoform into separate strata.
-                std::vector<int> depth_ord(nv);
-                std::iota(depth_ord.begin(), depth_ord.end(), 0);
-                auto mix_cid = [&](int idx) -> uint64_t {
-                    uint64_t z = static_cast<uint64_t>(idx_to_cid[vcells[idx]]) + 0x9e3779b97f4a7c15ULL;
-                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-                    return z ^ (z >> 31);
-                };
-                std::sort(depth_ord.begin(), depth_ord.end(), [&](int a, int c) {
-                    double da = np_c[a] + ns_c[a], dc = np_c[c] + ns_c[c];
-                    if (da != dc) return da < dc;
-                    double ma = std::min(np_c[a], ns_c[a]), mc = std::min(np_c[c], ns_c[c]);
-                    if (ma != mc) return ma < mc;
-                    return mix_cid(a) < mix_cid(c);
-                });
-                int strata_sz = (nv < 8) ? nv : std::min(16, std::max(4, nv / 8));
-                std::vector<std::pair<int, int>> strata;
-                for (int st = 0; st < nv; st += strata_sz) {
-                    int en = std::min(nv, st + strata_sz);
-                    if (!strata.empty() && en - st < 4) strata.back().second = en;
-                    else strata.push_back({st, en});
-                }
-                // Exact zero-RNG stratified cross-cell covariance test (works cleanly for nv = 5..100,000):
-                // (1) When total stratified permutations prod(m_s!) <= 40,320 (covers nv = 5..10), enumerates ALL
-                //     stratified permutations exactly via std::next_permutation (exact distribution-free p-value, 0 RNG).
-                // (2) Above 40,320 permutations, matches exact Kazi-Aoual (1995) 4th-moment distribution-free
-                //     stratified permutation mean and variance (with exact cell-leverage kurtosis dX, dY) to Beta(a, b)
-                //     on R^2 = T / M_T and evaluates regularized incomplete beta upper tail I_{1 - R^2}(b, a).
-                auto betainc_reg = [](double a, double b, double x) -> double {
-                    if (x <= 0.0) return 0.0;
-                    if (x >= 1.0) return 1.0;
-                    auto betacf = [](double aa, double bb, double xx) -> double {
-                        constexpr int MAXIT = 200;
-                        constexpr double EPS = 3e-14, FPMIN = 1e-30;
-                        double qab = aa + bb, qap = aa + 1.0, qam = aa - 1.0;
-                        double c = 1.0, d = 1.0 - qab * xx / qap;
-                        if (std::fabs(d) < FPMIN) d = FPMIN;
-                        d = 1.0 / d;
-                        double h = d;
-                        for (int m = 1; m <= MAXIT; ++m) {
-                            int m2 = 2 * m;
-                            double dm = static_cast<double>(m);
-                            double num1 = dm * (bb - dm) * xx / ((qam + m2) * (aa + m2));
-                            d = 1.0 + num1 * d; if (std::fabs(d) < FPMIN) d = FPMIN;
-                            c = 1.0 + num1 / c; if (std::fabs(c) < FPMIN) c = FPMIN;
-                            d = 1.0 / d; h *= d * c;
-                            double num2 = -(aa + dm) * (qab + dm) * xx / ((aa + m2) * (qap + m2));
-                            d = 1.0 + num2 * d; if (std::fabs(d) < FPMIN) d = FPMIN;
-                            c = 1.0 + num2 / c; if (std::fabs(c) < FPMIN) c = FPMIN;
-                            d = 1.0 / d;
-                            double del = d * c; h *= del;
-                            if (std::fabs(del - 1.0) < EPS) break;
-                        }
-                        return h;
-                    };
-                    double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) + a * std::log(x) + b * std::log(1.0 - x));
-                    if (x < (a + 1.0) / (a + b + 2.0)) return std::max(0.0, std::min(1.0, bt * betacf(a, b, x) / a));
-                    return std::max(0.0, std::min(1.0, 1.0 - bt * betacf(b, a, 1.0 - x) / b));
-                };
-
-                int n_st = static_cast<int>(strata.size());
-                uint64_t total_exact_perms = 1;
-                for (int si = 0; si < n_st; ++si) {
-                    int ms = strata[si].second - strata[si].first;
-                    if (ms > 8) { total_exact_perms = 100000ULL; break; }
-                    uint64_t f = 1;
-                    for (int k = 2; k <= ms; ++k) f *= static_cast<uint64_t>(k);
-                    if (total_exact_perms > 40320ULL / f) { total_exact_perms = 100000ULL; break; }
-                    total_exact_perms *= f;
-                }
-
-                double p_val = 1.0;
-                if (total_exact_perms <= 40320ULL) {
-                    // Exact complete stratified permutation enumeration (0 RNG, 100% exact even under single-cell outliers!)
-                    auto eval_stat = [&](const std::vector<int>& perm_v) -> double {
-                        double s2 = 0.0;
-                        for (int j = 0; j < Dp; ++j) {
-                            for (int k = 0; k < Ds; ++k) {
-                                double c = 0.0;
-                                for (int i = 0; i < nv; ++i) c += Xc[i][j] * Yc[perm_v[i]][k];
-                                s2 += c * c;
-                            }
-                        }
-                        return s2;
-                    };
-                    std::vector<int> id_p(nv);
-                    std::iota(id_p.begin(), id_p.end(), 0);
-                    double obs_s = eval_stat(id_p);
-                    if (obs_s > 1e-18) {
-                        std::vector<std::vector<int>> st_ords(n_st);
-                        for (int si = 0; si < n_st; ++si) {
-                            int st = strata[si].first, en = strata[si].second;
-                            for (int idx = st; idx < en; ++idx) st_ords[si].push_back(depth_ord[idx]);
-                            std::sort(st_ords[si].begin(), st_ords[si].end());
-                        }
-                        std::vector<int> perm_v(nv, 0);
-                        uint64_t exceed = 0, total_c = 0;
-                        auto rec_enum = [&](auto& self, int si) -> void {
-                            if (si == n_st) {
-                                ++total_c;
-                                if (eval_stat(perm_v) >= obs_s - 1e-12) ++exceed;
-                                return;
-                            }
-                            int st = strata[si].first, en = strata[si].second;
-                            auto& vec = st_ords[si];
-                            do {
-                                for (int idx = st; idx < en; ++idx) perm_v[depth_ord[idx]] = vec[idx - st];
-                                self(self, si + 1);
-                            } while (std::next_permutation(vec.begin(), vec.end()));
-                        };
-                        rec_enum(rec_enum, 0);
-                        p_val = (total_c > 0) ? (static_cast<double>(exceed) / static_cast<double>(total_c)) : 1.0;
-                    }
-                } else {
-                    // Exact Kazi-Aoual (1995) 4th-moment stratified permutation mean & variance + bounded Beta tail
-                    std::vector<std::vector<double>> A_st(n_st, std::vector<double>(Dp * Dp, 0.0));
-                    std::vector<std::vector<double>> B_st(n_st, std::vector<double>(Ds * Ds, 0.0));
-                    std::vector<double> dX_st(n_st, 0.0), dY_st(n_st, 0.0), m_st(n_st, 0.0);
-                    std::vector<double> C_obs(Dp * Ds, 0.0);
-                    for (int si = 0; si < n_st; ++si) {
-                        int st = strata[si].first, en = strata[si].second;
-                        int ms = en - st;
-                        if (ms < 2) continue;
-                        m_st[si] = static_cast<double>(ms);
-                        std::vector<double> mx(Dp, 0.0), my(Ds, 0.0);
-                        for (int idx = st; idx < en; ++idx) {
-                            int i = depth_ord[idx];
-                            for (int j = 0; j < Dp; ++j) mx[j] += Xc[i][j];
-                            for (int k = 0; k < Ds; ++k) my[k] += Yc[i][k];
-                        }
-                        for (int j = 0; j < Dp; ++j) mx[j] /= static_cast<double>(ms);
-                        for (int k = 0; k < Ds; ++k) my[k] /= static_cast<double>(ms);
-                        for (int idx = st; idx < en; ++idx) {
-                            int i = depth_ord[idx];
-                            double rx2 = 0.0, ry2 = 0.0;
-                            for (int j = 0; j < Dp; ++j) {
-                                double xij = Xc[i][j] - mx[j];
-                                rx2 += xij * xij;
-                                for (int j2 = 0; j2 < Dp; ++j2) A_st[si][j * Dp + j2] += xij * (Xc[i][j2] - mx[j2]);
-                                for (int k = 0; k < Ds; ++k) C_obs[j * Ds + k] += xij * (Yc[i][k] - my[k]);
-                            }
-                            for (int k = 0; k < Ds; ++k) {
-                                double yik = Yc[i][k] - my[k];
-                                ry2 += yik * yik;
-                                for (int k2 = 0; k2 < Ds; ++k2) B_st[si][k * Ds + k2] += yik * (Yc[i][k2] - my[k2]);
-                            }
-                            dX_st[si] += rx2 * rx2;
-                            dY_st[si] += ry2 * ry2;
-                        }
-                    }
-                    double obs_stat = 0.0;
-                    for (double v : C_obs) obs_stat += v * v;
-                    double M_sqrt = 0.0, mu_T = 0.0, var_T = 0.0;
-                    for (int s1 = 0; s1 < n_st; ++s1) {
-                        if (m_st[s1] < 2.0) continue;
-                        double m1 = m_st[s1], df1 = m1 - 1.0;
-                        double A1 = 0.0, B1 = 0.0, A2 = 0.0, B2 = 0.0;
-                        for (int j = 0; j < Dp; ++j) A1 += A_st[s1][j * Dp + j];
-                        for (int k = 0; k < Ds; ++k) B1 += B_st[s1][k * Ds + k];
-                        for (int j = 0; j < Dp * Dp; ++j) A2 += A_st[s1][j] * A_st[s1][j];
-                        for (int k = 0; k < Ds * Ds; ++k) B2 += B_st[s1][k] * B_st[s1][k];
-                        M_sqrt += std::sqrt(std::sqrt(A2) * std::sqrt(B2));
-                        mu_T += (A1 * B1) / df1;
-                        if (m1 >= 4.0) {
-                            double t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m1 + 1.0) * (m1 - 2.0));
-                            double t2 = (m1 * (m1 + 1.0) * dX_st[s1] - df1 * (A1 * A1 + 2.0 * A2)) *
-                                        (m1 * (m1 + 1.0) * dY_st[s1] - df1 * (B1 * B1 + 2.0 * B2)) /
-                                        (m1 * df1 * (m1 + 1.0) * (m1 - 2.0) * (m1 - 3.0));
-                            var_T += std::max(0.0, t1 + t2);
-                        } else if (m1 >= 3.0) {
-                            var_T += 0.5 * (A2 * B2) / (df1 * df1);
-                        }
-                        for (int s2 = s1 + 1; s2 < n_st; ++s2) {
-                            if (m_st[s2] < 2.0) continue;
-                            double df2 = m_st[s2] - 1.0;
-                            double trAA = 0.0, trBB = 0.0;
-                            for (int j = 0; j < Dp * Dp; ++j) trAA += A_st[s1][j] * A_st[s2][j];
-                            for (int k = 0; k < Ds * Ds; ++k) trBB += B_st[s1][k] * B_st[s2][k];
-                            var_T += 4.0 * (trAA * trBB) / (df1 * df2);
-                        }
-                    }
-                    double M_T = M_sqrt * M_sqrt;
-                    if (M_T > 1e-24 && obs_stat > 0.0) {
-                        double R2 = std::max(0.0, std::min(1.0, obs_stat / M_T));
-                        double mu_R = mu_T / M_T;
-                        double var_R = var_T / (M_T * M_T);
-                        if (mu_R <= 1e-12 || mu_R >= 1.0 - 1e-12 || var_R <= 1e-18) {
-                            p_val = (R2 > mu_R + 1e-9) ? 0.0 : 1.0;
-                        } else {
-                            var_R = std::min(var_R, 0.99 * mu_R * (1.0 - mu_R));
-                            double ab = (mu_R * (1.0 - mu_R) / var_R) - 1.0;
-                            double a_b = std::max(1e-3, mu_R * ab);
-                            double b_b = std::max(1e-3, (1.0 - mu_R) * ab);
-                            p_val = betainc_reg(b_b, a_b, std::max(0.0, 1.0 - R2));
-                        }
-                    }
-                }
-                if (p_val > alpha_bonf) { still_unphased.push_back(b); continue; }
-
-                // Joint Poisson-Multinomial EM fitting row-stochastic M (multi-start: identity, shifted, uniform)
-                auto run_pm_em = [&](const std::vector<std::vector<double>>& M_init, std::vector<std::vector<double>>& M_out) -> double {
-                    M_out = M_init;
-                    std::vector<std::vector<double>> P_c(nv, std::vector<double>(Dp, 0.0));
-                    for (int i = 0; i < nv; ++i) {
-                        for (int j = 0; j < Dp; ++j) P_c[i][j] = (X[i][j] + 0.01) / (np_c[i] + 0.01 * Dp);
-                    }
-                    std::vector<double> q_hat(Ds, 0.0);
-                    double ll = -1e18;
-                    for (int it = 0; it < 30; ++it) {
-                        std::vector<std::vector<double>> M_num(Dp, std::vector<double>(Ds, 1e-4));
-                        double new_ll = 0.0;
-                        for (int i = 0; i < nv; ++i) {
-                            for (int k = 0; k < Ds; ++k) {
-                                double s_qk = 1e-12;
-                                for (int j = 0; j < Dp; ++j) s_qk += P_c[i][j] * M_out[j][k];
-                                q_hat[k] = s_qk;
-                                if (Y[i][k] > 0.0) new_ll += Y[i][k] * std::log(s_qk);
-                            }
-                            for (int j = 0; j < Dp; ++j) {
-                                if (X[i][j] > 0.0) new_ll += X[i][j] * std::log(std::max(P_c[i][j], 1e-12));
-                            }
-                            double denom_p = np_c[i] + ns_c[i] + 1e-4 * Dp;
-                            for (int j = 0; j < Dp; ++j) {
-                                double add_y = 0.0;
-                                for (int k = 0; k < Ds; ++k) {
-                                    if (Y[i][k] <= 0.0) continue;
-                                    double r_cjk = (P_c[i][j] * M_out[j][k]) / q_hat[k];
-                                    double y_r = Y[i][k] * r_cjk;
-                                    add_y += y_r;
-                                    M_num[j][k] += y_r;
-                                }
-                                P_c[i][j] = (X[i][j] + add_y + 1e-4) / denom_p;
-                            }
-                        }
-                        for (int j = 0; j < Dp; ++j) {
-                            double rs = 0.0;
-                            for (int k = 0; k < Ds; ++k) rs += M_num[j][k];
-                            for (int k = 0; k < Ds; ++k) M_out[j][k] = M_num[j][k] / std::max(rs, 1e-12);
-                        }
-                        if (it > 3 && std::abs(new_ll - ll) < 1e-5) { ll = new_ll; break; }
-                        ll = new_ll;
-                    }
-                    return ll;
-                };
-
-                // Strictly nested conditional multinomial LLR on Y given fixed Jeffreys-smoothed p_hat(X)
-                // (never refits per-cell P_c on Y, eliminating incidental-parameter inflation on nulls)
-                std::vector<std::vector<double>> P_fix(nv, std::vector<double>(Dp, 0.0));
-                for (int i = 0; i < nv; ++i) {
-                    for (int j = 0; j < Dp; ++j) P_fix[i][j] = (X[i][j] + 0.5) / (np_c[i] + 0.5 * Dp);
-                }
-                double ll_y_null = 0.0;
-                for (int i = 0; i < nv; ++i)
-                    for (int k = 0; k < Ds; ++k)
-                        if (Y[i][k] > 0.0) ll_y_null += Y[i][k] * std::log(std::max(q_bar[k], 1e-12));
-                std::vector<std::vector<double>> M_nest(Dp, std::vector<double>(Ds, 0.0));
-                for (int j = 0; j < Dp; ++j) for (int k = 0; k < Ds; ++k) M_nest[j][k] = q_bar[k];
-                double ll_y_alt = ll_y_null;
-                for (int it = 0; it < 25; ++it) {
-                    std::vector<std::vector<double>> Mn(Dp, std::vector<double>(Ds, 1e-4));
-                    for (int i = 0; i < nv; ++i) {
-                        for (int k = 0; k < Ds; ++k) {
-                            if (Y[i][k] <= 0.0) continue;
-                            double qk = 1e-12;
-                            for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
-                            for (int j = 0; j < Dp; ++j) Mn[j][k] += Y[i][k] * (P_fix[i][j] * M_nest[j][k]) / qk;
-                        }
-                    }
-                    for (int j = 0; j < Dp; ++j) {
-                        double rs = 0.0; for (int k = 0; k < Ds; ++k) rs += Mn[j][k];
-                        for (int k = 0; k < Ds; ++k) M_nest[j][k] = Mn[j][k] / std::max(rs, 1e-12);
-                    }
-                    double nll_y = 0.0;
-                    for (int i = 0; i < nv; ++i)
-                        for (int k = 0; k < Ds; ++k)
-                            if (Y[i][k] > 0.0) {
-                                double qk = 1e-12;
-                                for (int j = 0; j < Dp; ++j) qk += P_fix[i][j] * M_nest[j][k];
-                                nll_y += Y[i][k] * std::log(qk);
-                            }
-                    if (it > 2 && std::abs(nll_y - ll_y_alt) < 1e-5) { ll_y_alt = nll_y; break; }
-                    ll_y_alt = nll_y;
-                }
-                double bic_pen = 0.5 * static_cast<double>((Dp - 1) * (Ds - 1)) * std::log(std::max(tot_q, 2.0));
-                if (ll_y_alt - ll_y_null <= bic_pen) { still_unphased.push_back(b); continue; }
-
                 std::vector<std::vector<double>> M_best;
-                double ll_best = -1e18;
-                int n_starts = std::min(std::max(Dp, Ds) + 1, 5);
-                for (int st = 0; st < n_starts; ++st) {
-                    std::vector<std::vector<double>> Mi(Dp, std::vector<double>(Ds, 0.1 / Ds));
-                    for (int j = 0; j < Dp; ++j) {
-                        if (st < std::max(Dp, Ds)) {
-                            Mi[j][(j + st) % Ds] += 0.9;
-                        } else {
-                            for (int k = 0; k < Ds; ++k) Mi[j][k] = q_bar[k];
-                        }
-                        double rs = 0.0;
-                        for (int k = 0; k < Ds; ++k) rs += Mi[j][k];
-                        for (int k = 0; k < Ds; ++k) Mi[j][k] /= rs;
-                    }
-                    std::vector<std::vector<double>> Mo;
-                    double l = run_pm_em(Mi, Mo);
-                    if (l > ll_best) { ll_best = l; M_best = std::move(Mo); }
+                if (!phase_bridge_cross_cell_matrix(X, Y, vcell_ids, alpha_bonf, M_best)) {
+                    still_unphased.push_back(b);
+                    continue;
                 }
-
-                (void)ll_best;
 
                 double bridge_abund = 0.0;
                 std::vector<std::vector<int>> next_paths;
@@ -3904,7 +3932,7 @@ static DeNovoStats run_denovo_pipeline(
 // ---------------------------------------------------------------------------
 // Clean C ABI for Python ctypes / zero-dependency wheel compilation
 // ---------------------------------------------------------------------------
-#include "weft_bam_ref.hpp"
+#include "ref_guided/engine.hpp"
 
 extern "C" {
 
@@ -4085,7 +4113,9 @@ int weft_ref_assemble_c(
         std::string ct = (cb_tag && cb_tag[0]) ? std::string(cb_tag) : std::string("CB");
         std::string gg = guide_gtf ? std::string(guide_gtf) : std::string();
         std::string ocm = out_cell_matrix ? std::string(out_cell_matrix) : std::string();
-        return weft::run_ref_bam_pipeline(bams, std::string(out_gtf), rf, ofa, stranded_mode, threads, use_umi, ut, ct, gg, ocm, out_n_tx);
+        const int eff_threads = weft::denovo_threads(threads);
+        return weft::rg::run(bams, std::string(out_gtf), rf, ofa, stranded_mode, eff_threads,
+                             use_umi != 0, ut, ct, gg, ocm, out_n_tx);
     } catch (...) {
         return -5;
     }
