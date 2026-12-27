@@ -166,8 +166,9 @@ class Guide {
         string line;
         vector<char> some(1 << 16);
         while (gzgets(f.get(), some.data(), some.size())) {
-            line += some.data();
-            if (line.empty()) continue;
+            const size_t got = std::strlen(some.data());
+            if (!got) { line.clear(); continue; }
+            line.append(some.data(), got);
             if (line.back() != '\n' && !gzeof(f.get())) continue;
             vector<string> v;
             for (size_t at = 0; line[0] != '#' && v.size() < 9;) {
@@ -181,11 +182,11 @@ class Guide {
             const auto c = number.find(v[0]);
             const string name = attribute(v[8], "transcript_id");
             char *e1 = nullptr, *e2 = nullptr;
-            const i64 f64 = std::strtoll(v[3].c_str(), &e1, 10) - 1, t64 = std::strtoll(v[4].c_str(), &e2, 10);
+            const long long raw1 = std::strtoll(v[3].c_str(), &e1, 10), raw2 = std::strtoll(v[4].c_str(), &e2, 10);
             const int s = v[6] == "-";
-            if (c == number.end() || name.empty() || e1 == v[3].c_str() || e2 == v[4].c_str() ||
-                f64 < 0 || t64 <= f64 || t64 > INT32_MAX / 2) continue;
-            const int from = (int)f64, to = (int)t64;
+            if (c == number.end() || name.empty() || e1 == v[3].c_str() || *e1 != '\0' || e2 == v[4].c_str() || *e2 != '\0' ||
+                raw1 < 1 || raw2 < raw1 || raw2 > INT32_MAX / 2) continue;
+            const int from = (int)(raw1 - 1), to = (int)raw2;
             const auto [x, first] = found.insert({{2 * c->second + s, name}, {{}, (u32)names_.size()}});
             x->second.exon.push_back(s ? Block(-to, -from) : Block(from, to));
             if (!first) continue;
@@ -201,9 +202,12 @@ class Guide {
             auto& e = x.second.exon;
             std::sort(e.begin(), e.end());
             vector<Block> in;
-            for (size_t k = 0; k + 1 < e.size(); ++k)
-                if (e[k + 1].first > e[k].second) in.push_back({e[k].second, e[k + 1].first});
-            all[x.first.first][std::move(in)].push_back({{e[0].first, e.back().second}, x.second.called});
+            int hi = e[0].second;
+            for (size_t k = 0; k + 1 < e.size(); ++k) {
+                if (e[k + 1].first > hi) in.push_back({hi, e[k + 1].first});
+                hi = std::max(hi, e[k + 1].second);
+            }
+            all[x.first.first][std::move(in)].push_back({{e[0].first, hi}, x.second.called});
         }
         strand.resize(all.size());
         size_t many = 0;

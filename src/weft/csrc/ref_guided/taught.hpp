@@ -8,6 +8,7 @@ class Taught {
     // The evidence for a transcript, and what the rest of the annotation says about it
     enum { ODDS = evidence::N, KEPT, WHOLE, FULL, INTRONS, SITES, BEFORE, AFTER, START, STOP, N };
     typedef array<Short, N> Known;
+    static constexpr int SORTS = 4;
     static vector<Block> introns(const Transcript& t) {  // in the direction of transcription
         vector<Block> in(t.runs - 1);
         for (int k = 0; k + 1 < t.runs; ++k) in[k] = {t.exon(k).second, t.exon(k + 1).first};
@@ -79,9 +80,17 @@ class Taught {
                 const int introns = T[i]->runs - 1;
                 const Gene& g = *T[i]->home;
                 const auto m = most.find(&g);
-                const u8 kind = (x[i][INTRONS] < introns) + 2 * (m != most.end() && T[i]->x[evidence::TAKES] < m->second);
-                asked[i] = {T[i]->known(), kind, x[i][BEFORE] + x[i][AFTER] > 0,
-                            left[std::min(introns, (int)left.size() - 1)]};
+                // Its sort: no other one has an intron of it; others have all; they have all its splice sites; or not all.
+                // Some of the second sort only combine in another way what two of the annotation have, and these explain all
+                // their molecules. That does not show that the annotation lacks such ones: the share of the last sort counts
+                enum { ALONE, SEEN, SITED, OTHER, EXPLAINED };
+                const int sort = x[i][INTRONS] == introns ? ALONE
+                                 : x[i][INTRONS] > 0      ? (x[i][SITES] > 0 ? OTHER : SITED)
+                                                          : (T[i]->needed < 0.5 ? EXPLAINED : SEEN);
+                const bool less = m != most.end() && T[i]->x[evidence::TAKES] < m->second,  // than the main one there
+                           within = x[i][BEFORE] + x[i][AFTER] > 0;
+                asked[i] = {T[i]->known(), (u8)(std::min<int>(sort, OTHER) + SORTS * less), within,
+                            left[std::min(introns, (int)left.size() - 1)], (u8)(within ? EXPLAINED + 1 : sort)};
                 parts[i] = g.strand ? part(S.chrom[g.chrom], S.size[g.chrom], -T[i]->hi, -T[i]->lo)
                                     : part(S.chrom[g.chrom], S.size[g.chrom], T[i]->lo, T[i]->hi);
             }
@@ -100,12 +109,17 @@ class Taught {
             else if (t.p > 0)
                 before += t.p, t.p = p, after += p;
         }
-        LOG("the annotation holds %zu of %zu transcripts that the molecules suggest: %.1f%% of the real main ones, and %.1f%% of "
-            "those that share an intron with others of it; %.1f%% and %.1f%% of the others; of the mistakes %.3f as large "
-            "shares, and of parts of others with 1, 3 and 10 introns %.1f%%, %.1f%% and %.1f%%. %.0f of them are real, and of "
-            "the others %.0f, or %.0f without it",
-            many, teachers, 100 * held.real({}), 100 * held.real({false, 1}), 100 * held.real({false, 2}),
-            100 * held.real({false, 3}), held.wrong({}) / held.real({}),
+        auto shares = [&](int less) {
+            char b[64];
+            auto of = [&](int sort) { return 100 * held.real({false, (u8)(sort + SORTS * less)}); };
+            snprintf(b, sizeof b, "%.1f%%, %.1f%%, %.1f%% and %.1f%%", of(0), of(1), of(2), of(3));
+            return string(b);
+        };
+        LOG("the annotation holds %zu of %zu transcripts that the molecules suggest: of the real main ones %s, by what others "
+            "of it share with them (no intron, all, all splice sites, fewer), and of the others %s; of the mistakes %.3f as "
+            "large shares, and of parts of others with 1, 3 and 10 introns %.1f%%, %.1f%% and %.1f%%. %.0f of them are real, "
+            "and of the others %.0f, or %.0f without it",
+            many, teachers, shares(0).c_str(), shares(1).c_str(), held.wrong({}) / held.real({}),
             100 * left[std::min<size_t>(1, left.size() - 1)], 100 * left[std::min<size_t>(3, left.size() - 1)],
             100 * left[std::min<size_t>(10, left.size() - 1)], (double)in, (double)after, (double)before);
     }

@@ -26,6 +26,7 @@ struct Draft {  // a transcript while its gene is worked on
     bool told = false;                   // only the annotation suggests it
     bool helped = false;                 // without the annotation one of its introns would be taken for a mistake
     double shown = 1;                    // then the probability that they show it nevertheless
+    double needed = 1;                   // see Transcript
 };
 
 // Concentration of the Ewens sampling law that expects T kinds among C + 1 molecules: the number of molecules that a
@@ -126,7 +127,8 @@ class Locus {  // the transcripts of one connected part of an exon graph
             k.hi = E->strand ? -t.exon[0].first : t.exon.back().second;
             k.depth = t.depth, k.length = t.length, k.real = t.real, k.kept = t.kept, k.whole = t.whole, k.full = t.full;
             std::copy(t.others, t.others + 2, k.others);
-            k.begins = t.begins, k.stops = t.stops, k.foreign = t.foreign, k.told = t.told, k.helped = t.helped, k.blind = t.blind, k.shown = t.shown;
+            k.begins = t.begins, k.stops = t.stops, k.foreign = t.foreign, k.told = t.told, k.helped = t.helped;
+            k.blind = t.blind, k.shown = t.shown, k.needed = t.needed;
             G.run.insert(G.run.end(), t.path.begin(), t.path.end());
             G.T.push_back(k);
         }
@@ -139,7 +141,9 @@ class Locus {  // the transcripts of one connected part of an exon graph
         for (auto& t : T) D.add(t.path.data(), t.path.size(), t.begins, t.stops, E->S.places(t.length));
         for (size_t f = 0; f < Q.size(); ++f) D.count(Q[f], Q.length(f), Q.w[f] - Q.v[f], Q.v[f]);
         D.solve(1, E->S.wholes, 100);
+        const vector<double> needed = D.needed([&](int r) { return T[r].x[evidence::KNOWN] != 0; });
         for (size_t r = 0; r < T.size(); ++r) {
+            T[r].needed = needed[r];
             const double n = D.part[0][r] + D.part[1][r];
             T[r].x[evidence::TAKES] = lg(n), T[r].whole = D.part[1][r], T[r].full = D.full[r];
             // whole molecules with all its introns: one is as likely a mistake as not, and every further one halves that

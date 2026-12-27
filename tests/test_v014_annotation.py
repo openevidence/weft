@@ -122,6 +122,36 @@ def test_transcripts_that_the_annotation_lacks_are_reported_beside_it():
     assert len(got & true) >= 0.97 * len(true) and len(got - true) <= 2, f"{len(got & true)} of {len(true)}, {len(got - true)} others"
 
 
+def test_a_sort_of_isoform_that_the_annotation_lacks_altogether():
+    """Every gene has an annotated transcript, with 0 to 40 molecules. In some genes there is another one, too, which skips an
+    exon or keeps an intron, and is not annotated. The other genes have one that skips an exon in the annotation, but no
+    molecule of it. So the annotation holds none of the others that are there. Many molecules show them: that must count."""
+    size, missed = 3800, []
+    for sort, seed in (("skips", 1500), ("skips", 1505), ("keeps", 1501)):
+        rng = np.random.default_rng(seed)
+        g = _genome(1002 * size, seed)
+        known, new, reads = [], [], []
+        for k in range(1000):
+            exon = _gene(g, rng, size * (k + 1), 7, DONOR, ACCEPTOR)
+            i, j = (int(x) for x in rng.choice(range(1, 6), 2, replace=False))
+            known.append(exon)
+            there = [(exon, (0, 1, 2, 3, 5, 10, 20, 40)[k % 8])]
+            if rng.random() < 0.15:
+                new.append(exon[:j] + ([(exon[j][0], exon[j + 1][1])] + exon[j + 2:] if sort == "keeps" else exon[j + 1:]))
+                there.append((new[-1], (5, 20, 60)[k % 3]))
+            else:
+                known.append(exon[:i] + exon[i + 1:])
+            for t, n in there:
+                length = sum(b - a for a, b in t)
+                for _ in range(n):
+                    first = int(rng.integers(0, 6)) if rng.random() > 0.35 else int(rng.integers(0, length - 150))
+                    reads.append((*_read(t, first, length - int(rng.integers(0, 6))), "+"))
+        with tempfile.TemporaryDirectory() as td:
+            got = _chains(_run(td, g, reads, guide=_guide(td, [(t, "+") for t in known])))
+        missed.append((sum(_chain(t) not in got for t in new), len(new)))
+    assert all(m <= 0.05 * n for m, n in missed), f"missed, and all: {missed}"
+
+
 def test_introns_that_every_alignment_puts_beside_their_place():
     """In every second gene the fourth intron lies 3 to 8 bases beside its place in all alignments, where the bases differ."""
     rng = np.random.default_rng(1404)
@@ -403,7 +433,7 @@ def test_two_genes_without_introns_on_both_strands_of_one_place():
     assert out[0] == out[1] and {name for _, name in out[0].values()} == {f"t{i}" for i in range(len(known))}
 
 
-def test_v014_bgzf_recompression_invariance_t266():
+def test_v014_bgzf_recompression_invariance():
     """Different BGZF block boundaries / compression levels (-l 1 vs -l 9) yield bit-identical GTF."""
     import hashlib
     import struct
@@ -491,6 +521,10 @@ def test_v014_malformed_guide_gtf_and_edge_cases_asan_safe():
         gtf = os.path.join(td, "bad.gtf")
         with open(gtf, "wb") as f:
             f.write(b"\x00\n")
+            f.write(b'chr1\tsrc\texon\t-9223372036854775808\t200\t.\t+\t.\tgene_id "GM"; transcript_id "TM";\n')
+            f.write(b'chr1\tsrc\texon\t100abc\t200\t.\t+\t.\tgene_id "GT"; transcript_id "TT";\n')
+            f.write(b'chr1\tsrc\texon\t100\t300\t.\t+\t.\tgene_id "GN"; transcript_id "TN";\n')
+            f.write(b'chr1\tsrc\texon\t150\t200\t.\t+\t.\tgene_id "GN"; transcript_id "TN";\n')
             f.write(b'chr1\tsrc\texon\t3000000000\t3000000500\t.\t+\t.\tgene_id "G0"; transcript_id "T0";\n')
             f.write(b'chr1\tsrc\texon\t500\t400\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
             f.write(b'chr1\tsrc\texon\t1000\t1200\t.\t+\t.\tgene_id "G2"; transcript_id "T2";\n')

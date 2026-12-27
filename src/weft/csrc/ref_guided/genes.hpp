@@ -92,6 +92,7 @@ struct Transcript {
     bool helped = false;                   // without the annotation one of its introns would be taken for a mistake
     bool told = false;                     // only the annotation suggests it, not the molecules by themselves; then
     float shown = 1;                       // the probability that they show it nevertheless
+    float needed = 1;                      // the probability that others of the annotation do not explain all that suggests it
     double own() const { return std::exp((double)x[evidence::OWN]); }
     bool known() const { return x[evidence::KNOWN] != 0; }
     Block exon(int k) const;  // in the direction of transcription; from the end if negative
@@ -152,6 +153,26 @@ class Division {
         if (v[0].empty()) return;
         if (fragments > 0) C[v[0]][0] += fragments;
         if (wholes > 0) C[v[1]][1] += wholes;
+    }
+    // How likely is it that not all molecules of each are mistakes, if those do not count that another one, among the given
+    // ones, explains as well? One is as likely a mistake as not, and every further one halves that. Relative to the same for
+    // all of them
+    template <class Fn>
+    vector<double> needed(Fn given) const {
+        vector<double> all(path.size(), 0), left(path.size(), 0);
+        for (auto& c : C) {
+            const double n = c.second[0] + c.second[1];
+            float best[2] = {0, 0};  // the first and the second one of the given ones
+            for (auto& x : c.first)
+                if (given(x.first)) best[1] = std::max(best[1], std::min(best[0], x.second)), best[0] = std::max(best[0], x.second);
+            for (auto& x : c.first) {
+                const float other = given(x.first) && x.second == best[0] ? best[1] : best[0];
+                all[x.first] += n, left[x.first] += x.second > other ? n * (1 - other / x.second) : 0;
+            }
+        }
+        for (size_t r = 0; r < all.size(); ++r)
+            left[r] = all[r] > 0 ? std::expm1(-std::log(2.0) * left[r]) / std::expm1(-std::log(2.0) * all[r]) : 1;
+        return left;
     }
     void solve(double place, double whole, int rounds) {
         const int m = path.size();

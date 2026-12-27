@@ -8,28 +8,32 @@ namespace weft::rg {
 
 struct Asked {  // what an annotation has to do with something that may be real
     bool known = false;   // it holds it
-    u8 kind = 0;          // it holds others there: + 1; the sample shows more of another one there: + 2
+    u8 kind = 0;          // of which kind it is: the annotation holds another share of each
     bool part = false;    // it is a part of another one that it holds, as a broken molecule leaves it
     float held = 0;       // then the annotation holds this share of such parts
+    u8 line = 0;          // what is known otherwise says too much or too little by the same for all with this number
 };
 
 // The shares of the real ones and of the mistakes that an annotation holds, of the mistakes never a larger one. How likely
 // something is real is known otherwise, by log odds x, but these may say too much or too little: a + b x are right. Where
 // more evidence makes no more of them annotated, all are real, and those that are missing there are missing in the
-// annotation. It may lack genes, or all but one transcript of each, so its share of every kind is another one. Broken
-// molecules show the same parts again and again, so these have a line of their own
+// annotation. It may lack genes, or all but one transcript of each, or all that skip an exon, so its share of every kind
+// is another one, more or less than a common one. And where the evidence misleads, it does so for one sort of them more than
+// for another, so each has a line of its own. If the annotation holds none of a sort, either it lacks them or they are
+// mistakes: the share or the line moves, and that of both which has less to say against it
 struct Held {
-    static constexpr int KINDS = 4;
-    enum { REAL, LINE = REAL + KINDS, SLOPE = LINE + 2, WRONG, N };
-    // log odds for the shares, that of the mistakes as one of the other; the line, and the logarithm of its slope
+    static constexpr int KINDS = 8, LINES = 6;
+    enum { REAL, LINE = REAL + KINDS, SLOPE = LINE + LINES, COMMON, WRONG, N };
+    // log odds for the shares, of every kind relative to the common one, and that of the mistakes as one of the other; the
+    // lines, and the logarithm of their slope
     array<double, N> law{};
     static constexpr double ODD = 0.01;  // before any is seen: so few mistakes are annotated, by chance
     Held() { law[WRONG] = std::log(ODD / (1 - ODD)); }
     static double share(double s) { return 1 / (1 + std::exp(-s)); }
-    double line(double x, const Asked& q) const { return law[LINE + q.part] + std::exp(law[SLOPE]) * x; }
+    double line(double x, const Asked& q) const { return law[LINE + q.line] + std::exp(law[SLOPE]) * x; }
     double chance(double x, const Asked& q) const { return share(line(x, q)); }
-    void straight() { law[LINE] = law[LINE + 1] = law[SLOPE] = 0; }  // the log odds are right from now on
-    double real(const Asked& q) const { return share(law[REAL + q.kind]); }
+    void straight() { std::fill(law.data() + LINE, law.data() + COMMON, 0.0); }  // the log odds are right from now on
+    double real(const Asked& q) const { return share(law[COMMON] + law[REAL + q.kind]); }
     double wrong(const Asked& q) const { return q.part ? std::min((double)q.held, real(q)) : real(q) * share(law[WRONG]); }
     // How likely it is real, after it is known whether the annotation holds it
     double after(double p, const Asked& q) const {
@@ -37,10 +41,10 @@ struct Held {
         return a + b > 0 ? a / (a + b) : p;
     }
     // The likeliest numbers: scoring steps, shorter ones where a whole one goes too far. Shares count as if one more thing
-    // were known, half of which is annotated, and that of the mistakes as if one were found annotated among as many as it
-    // takes; the other numbers are as they are here at first, give or take one. again: all but the share of the mistakes
-    // are known already. An annotation that holds mistakes and real ones alike would not say where the line lies, and it
-    // would move a little every time
+    // were known, half of which is annotated, and those of the kinds as if half of it were more often so than usual; that of
+    // the mistakes as if one were found annotated among as many as it takes; the other numbers are as they are here at
+    // first, give or take one. again: all but the share of the mistakes are known already. An annotation that holds mistakes
+    // and real ones alike would not say where the line lies, and it would move a little every time
     void learn(const vector<float>& x, const vector<Asked>& q, bool again, int th) {  // of the first ones
         struct Slope {
             Sum value, g[N], h[N][N];
@@ -59,10 +63,10 @@ struct Held {
                     const double p = chance(x[k], a), r = real(a), w = wrong(a),
                                  y = std::min(1 - 1e-9, std::max(1e-9, w + (r - w) * p)), line = (r - w) * p * (1 - p);
                     s.value += std::log(a.known ? y : 1 - y);
-                    const int at[] = {REAL + a.kind, LINE + a.part, SLOPE, WRONG};
-                    const double d[] = {(1 - r) * (r * p + (a.part && w < r ? 0 : w * (1 - p))), line,
-                                        line * std::exp(law[SLOPE]) * x[k], a.part ? 0 : w * (1 - w / r) * (1 - p)};
-                    for (int i = 0; i < 4; ++i) {
+                    const int at[] = {REAL + a.kind, LINE + a.line, SLOPE, COMMON, WRONG};
+                    const double held = (1 - r) * (r * p + (a.part && w < r ? 0 : w * (1 - p)));
+                    const double d[] = {held, line, line * std::exp(law[SLOPE]) * x[k], held, a.part ? 0 : w * (1 - w / r) * (1 - p)};
+                    for (int i = 0; i < 5; ++i) {
                         s.g[at[i]] += d[i] * (a.known ? 1 / y : -1 / (1 - y));
                         for (int j = 0; j <= i; ++j) s.h[at[i]][at[j]] += d[i] * d[j] / (y * (1 - y));
                     }
@@ -70,7 +74,7 @@ struct Held {
             });
             for (int i = 0; i < N; ++i) {
                 const double v = law[i], p = share(v), is = i == WRONG ? 1 : 0.5, all = i == WRONG ? 1 / ODD : 1;
-                if (i < LINE || i == WRONG)
+                if (i < LINE || i >= COMMON)
                     s.value += is * std::log(p) + (all - is) * std::log(1 - p), s.g[i] += is - all * p, s.h[i][i] += all * p * (1 - p);
                 else
                     s.value += -v * v / 2, s.g[i] += -v, s.h[i][i] += 1;
@@ -106,6 +110,7 @@ struct Held {
                 s = look();
                 if (s.value >= value) break;
             }
+            if (s.value < value) { law = before; s = look(); break; }
             if (s.value - value < 1e-3) break;
         }
     }

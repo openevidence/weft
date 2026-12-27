@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/weft/blob/main/paper/WEFT.pdf)
 
-**v0.14.0** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
+**v0.14.1** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
 
 https://github.com/user-attachments/assets/e8701945-349e-4106-9721-095df32704f9
 
@@ -12,14 +12,19 @@ WEFT (`weft-asm`) assembles full-length isoforms from short reads, long reads (P
 
 It can also write a per-cell isoform matrix (`--cell-matrix`) and annotate *de novo* transcripts against proteins with [PARALLAX](https://pypi.org/project/parallax-align/).
 
-> The linked PDF describes the v0.2.0 architecture; this README reflects v0.14.0.
+> The linked PDF describes the v0.2.0 architecture; this README reflects v0.14.1.
 
-## Known issues (0.14.0)
+## Known issues (0.14.1)
 
-- **Annotation-guided (`-G`) edge cases:** On SIRV-Set 4 spike-ins with a complete annotation, WEFT `-G` scores 89.0 vs 91.6 for StringTie `-G` (while leading on incomplete spike-in annotations 82.7 vs 79.2). On a coding-genes-only annotation with PacBio reads, IsoQuant edges WEFT 96.2 vs 95.1 (while WEFT leads on ONT R10.4 88.9 vs 88.6 and ONT R9.4 83.7 vs 67.6). An annotation covering only a single chromosome does not help Nanopore reads (77.7 / 72.1 vs 78.1 / 74.0 unguided), and transcript start/end coordinates are still reported at the outermost covered base.
+- **Annotation-guided (`-G`) edge cases:** On SIRV-Set 4 spike-ins with a complete annotation, WEFT `-G` scores 89.0 vs 91.6 for StringTie `-G` (incomplete 80.4 vs 79.2; over-annotated 86.9 vs 88.8). On a coding-genes-only annotation with PacBio reads, IsoQuant edges WEFT 96.2 vs 95.1 (while WEFT leads on ONT R10.4 88.9 vs 88.6 and ONT R9.4 83.7 vs 67.6). An annotation covering only a single chromosome does not help Nanopore reads (77.7 / 72.1 vs 78.1 / 74.0 unguided), and transcript start/end coordinates are still reported at the outermost covered base.
 - **Unguided full-GENCODE denominator trade-off:** Using one unified statistical law with and without `-G` raises precision on 14 of 15 official human and mouse datasets (mean 44.7% → 45.7%), lifts exact-truth long-read simulations by +1.35 pp (ONT R9.4 70.5 → 74.1) and 20 diverse-species datasets by +0.20 pp, and cuts peak `VmHWM` RAM on all 15/15 datasets (0.83×–0.99×, mean 0.91×), while shifting full-GENCODE unguided F1 by -0.11 pp across the 15 official sets because the full-GENCODE denominator rewards reporting larger sets.
-- **Genomic DNA single-exon calls & 10-read synthetic junctions:** Across 22 real whole-genome DNA libraries (both unguided, with true `-G`, and with adversarial decoy `-G`) plus soybean gDNA, v0.14.0 emits 0 false spliced transcripts (down from 156,837 decoy-`-G` false positives in v0.13.0). Two non-spliced genomic DNA libraries still emit single-exon calls (zebrafish 845 vs 18,650 in StringTie 3; human WGS 12 vs 903; 0 in the other 20 species), and planted 10-read clean-flank GT-AG junctions are still called (`DEEP = 8`).
+- **Genomic DNA single-exon calls & 10-read synthetic junctions:** Across 22 real whole-genome DNA libraries (both unguided, with true `-G`, and with adversarial decoy `-G`) plus soybean gDNA, v0.14.1 emits 0 false spliced transcripts (down from 156,837 decoy-`-G` false positives in v0.13.0). Two non-spliced genomic DNA libraries still emit single-exon calls (zebrafish 845 vs 18,650 in StringTie 3; human WGS 12 vs 903; 0 in the other 20 species), and planted 10-read clean-flank GT-AG junctions are still called (`DEEP = 8`).
 - **Shared 100-bp adapter null (`null_ad100_5k`, pre-existing in v0.9.4):** 5,000 random 1.2-kb inserts sharing identical 100-bp 5'/3' ends route to the k-mer engine and emit 512 short adapter-tip contigs (unchanged); 5,000 plain random-DNA and 60-bp shared-adapter nulls emit 0.
+
+## What's new in v0.14.1
+
+- **Fixes novel-isoform suppression under `-G` when an entire splice-novelty class is absent from the annotation (`genes.hpp`, `paths.hpp`, `taught.hpp`, `teacher.hpp`):** Models annotation completeness across four splice-novelty sorts (no shared introns, all introns shared, all splice sites shared, or novel splice sites, plus molecule-explained combinations via `Division::needed()`) with per-sort calibration lines, eliminating runaway suppression of high-support novel isoforms when absent annotated isoforms dominate. Across all 27 simulated 3,000-gene stress samples (where v0.14.0 collapsed to 28% novel recall and 1% at 60 reads on 3 of 27 samples), v0.14.1 recovers 98.5%–99.8% of novel isoforms in every sample with fewer false calls (11.7 vs 14.2/sample), recovers 99%–100% across all 224 additional missing-sort stress runs (7 splice-novelty sorts × 4 settings × 8 seeds on the trial sweep), holds 0/44 spliced false calls on real and decoy-`-G` WGS DNA, lifts IsoQuant ONT R9.4 `-G` 86.4 → 86.6 and thin 1-isoform/gene ONT R9.4 `-G` 75.9 → 77.1 (with honest trades of -0.21 pp on six real human `-G` sets 54.5 → 54.3, still +10.7 pp ahead of StringTie `-G` 43.6; -0.1 pp on thin 1-isoform/gene ONT R10.4 84.0 → 83.9; and -2.3 / -0.2 / -0.9 pp on 4-library SIRV-Set 4 spike-ins), and remains 100% byte-identical without `-G` and in all *de novo* modes.
+- **GTF coordinate-parsing hardening & test hygiene (`guide.hpp`, `teacher.hpp`, `tests/test_v014_annotation.py`):** Guards `strtoll` underflow (`raw1 < 1` before `- 1`), trailing non-numeric coordinate bytes, mid-line NUL bytes, and nested malformed exons; restores `law = before` if backtracking stalls in `Held::learn()`; compiles with 0 warnings across GCC and Clang `-Wall -Wextra -Werror`, passes ASan+UBSan+`-ftrivial-auto-var-init=pattern`+`_GLIBCXX_ASSERTIONS`, and passes 214/214 tests.
 
 ## What's new in v0.14.0
 
@@ -29,7 +34,7 @@ It can also write a per-cell isoform matrix (`--cell-matrix`) and annotate *de n
   - **Six real human datasets (30% held-out `-G`, strict multi-protocol truth):** 54.4 vs StringTie `-G` 43.6 (+10.8 pp) and v0.13.0 `-G` 38.8 (+15.6 pp); annotated single-exon recall rises 15%–17% → 94% / 91% / 88% (vs IsoQuant 92% / 88% / 71%).
   - **Adversarial decoy-`-G` genomic DNA:** Drops false spliced transcripts from 156,837 (in 19 of 22 species in v0.13.0) to 0 across all 22 species with both true and decoy annotations.
 - **One unified law without `-G` + lower peak RAM on all 15/15 official open datasets:** Exact-truth long-read simulations improve to 91.3 / 78.2 / 74.1 (ONT R9.4 +3.5 pp over v0.13.0 70.5), multi-protocol real human strict truth improves 39.4 → 39.6, and 20 diverse-species datasets improve +0.20 pp; precision rises on 14/15 official sets (mean 44.7% → 45.7%, with WTC11 CapTrap SIRV-Set 4 90.5 → 92.7 and ONT dRNA SIRV-Set 4 67.1 → 71.0). Setting `M_MMAP_THRESHOLD = 128 KiB` at entry of `assemble()` (`base.hpp`, `engine.hpp`) cuts peak `VmHWM` RAM on all 15/15 official open datasets (mean 0.91×, up to -17% at 0-byte GTF diff: e.g., WTC11 PE 262 → 230 MB, WTC11 ONT dRNA 170 → 144 MB, A549 ONT dRNA 202 → 169 MB, mESC PacBio 135 → 120 MB).
-- **16.7× lower reference-free deep-WGS peak RAM (`61.55 GiB` OOM → `3.69 GiB`) + diagnostic warning:** Adding interior non-border continuity pruning in `Locus::cut()` (`paths.hpp`) eliminates the reference-free (`no --ref`) deep-WGS OOM kill on 13.4M-read mouse WGS DNA (`mouse_129_pe` no-ref: 61.55 GiB OOM → 3,783 MB in 63.9s, exit 0; with `--ref`: 0 FPs in 156 MB), while preserving full alt-TES isoform recovery. When a BAM has spliced reads yet every observed junction is rejected (e.g., genomic DNA or synthetic sequences without eukaryotic splice motifs), WEFT now emits a clear warning via Python `RuntimeWarning` and CLI stderr.
+- **16.7× lower reference-free deep-WGS peak RAM (61.55 GiB OOM → 3.69 GiB) + diagnostic warning:** Adding interior non-border continuity pruning in `Locus::cut()` (`paths.hpp`) eliminates the reference-free (`no --ref`) deep-WGS OOM kill on 13.4M-read mouse WGS DNA (`mouse_129_pe` no-ref: 61.55 GiB OOM → 3,783 MB in 63.9s, exit 0; with `--ref`: 0 FPs in 156 MB), while preserving full alt-TES isoform recovery. When a BAM has spliced reads yet every observed junction is rejected (e.g., genomic DNA or synthetic sequences without eukaryotic splice motifs), WEFT now emits a clear warning via Python `RuntimeWarning` and CLI stderr.
 - **Hardened memory safety, strict invariance, & 100% bit-exact *de novo* parity:** Zero *de novo* lines modified (byte-identical PE and LR *de novo* outputs vs v0.13.0); strict byte-identical invariance across 1/4/8 threads, serial no-OpenMP builds, `@SQ` reversals, GTF row shuffles, BGZF recompression levels (`-l 1` vs `-l 9`), and mirrored genomes; 0 warnings across GCC OpenMP, GCC serial, GCC non-glibc, Clang serial, and Clang non-glibc `-Wall -Wextra -Werror`; ASan+UBSan+`_GLIBCXX_ASSERTIONS` clean; 213/213 tests pass.
 
 ## What's new in v0.13.0
@@ -37,7 +42,7 @@ It can also write a per-cell isoform matrix (`--cell-matrix`) and annotate *de n
 - **Pareto leap across all 15/15 open whole-genome benchmarks (+0.08 to +0.76 pp F1, 1.7×–3.0× faster, 2.2×–6.1× lower peak RAM than v0.12.0):** Replaces per-chromosome in-memory alignment retention with depth-bounded, unlinked POSIX temporary molecule storage (`molecules.hpp`, `reads.hpp`, `sample.hpp`), sample-wide splice-gap calibration with per-gene unusual-motif inference (`slips.hpp`, `likeness.hpp`), a learned Beta-mixture transcript-end share model (`shares.hpp`, `ends.hpp`), and joint transcript+intron expected-F1 selection (`engine.hpp`). Across all 15 official human and mouse datasets on the same 8-thread host, v0.13.0 improves F1 on 15/15 (mean +0.33 pp; precision 43.1% → 44.7%), cuts wall time by 1.7× to 3.0× (e.g., WTC11 PE+PB hybrid 171.5s → 63.7s; WTC11 PE 96.2s → 35.1s; WTC11 PacBio 55.9s → 28.4s), and slashes peak `VmHWM` RAM by 2.2× to 6.1× (WTC11 PE+PB 1,970 → 391 MB; WTC11 PE 1,321 → 295 MB; WTC11 PacBio 942 → 273 MB; WTC11 ONT dRNA 399 → 167 MB).
 - **301,664 → 0 false spliced transcripts on real whole-genome DNA across 22 species + soybean:** Sample-wide calibration against non-canonical alignment gaps eliminates false spliced transcripts completely across all 22 real WGS DNA libraries and soybean gDNA (0 spliced FPs vs 301,664 in v0.12.0 and 116,886 in StringTie 3.0.3, while slashing Arabidopsis ONT WGS peak RAM from 73.97 GB to 165 MB and mouse WGS from 16.08 GB to 213 MB), as well as 0 across 16 simulated genomic DNA libraries and 2–5-read planted recurrent GT-AG junctions.
 - **Minus-strand `-G` guide fix, diagnostic error propagation, and memory-safety hardening:** Fixes negative-coordinate lookup in `paths.hpp` so `-G` annotation guidance rescues low-abundance isoforms symmetrically on both `+` and `-` strands (exact mirror symmetry); surfaces real C++ error details (such as BAM-vs-FASTA contig-length mismatches) via `weft_ref_last_error()`; enforces reciprocal mate matching, `EINTR`-safe I/O, strict BAM aux-tag and 1-bp-`N` bounds, and zero-UB vector indexing.
-- **100% bit-identical *de novo* parity, strict invariance, and portability:** Zero *de novo* lines modified (byte-identical PE and LR *de novo* outputs vs v0.12.0); exact byte-identical reference-guided output across 1/4/8 threads, serial no-OpenMP builds, `@SQ` contig reversals, and unsorted inputs; compiles with 0 warnings under GCC OpenMP and serial `-Wall -Wextra -Werror`; ASan/UBSan clean; 213/213 tests pass.
+- **100% bit-identical *de novo* parity, strict invariance, and portability:** Zero *de novo* lines modified (byte-identical PE and LR *de novo* outputs vs v0.12.0); exact byte-identical reference-guided output across 1/4/8 threads, serial no-OpenMP builds, `@SQ` contig reversals, and unsorted inputs; compiles with 0 warnings under GCC OpenMP and serial `-Wall -Wextra -Werror`; ASan/UBSan clean; 198/198 tests pass.
 
 ## What's new in v0.12.0
 
@@ -191,22 +196,22 @@ Every run uses one binary with no dataset-specific tuning, head-to-head with Str
 
 ![Head-to-head isoform accuracy benchmarks](figures/fig2_real_and_reference_benchmarks.png)
 
-**Annotation-guided assembly (`-G`, v0.14.0, 8 threads, exact intron-chain F1 unless noted):**
+**Annotation-guided assembly (`-G`, v0.14.1, 8 threads, exact intron-chain F1 unless noted):**
 
-| Guided Benchmark (`-G`) | **WEFT v0.14.0 `-G`** | WEFT v0.13.0 `-G` | StringTie 3 `-G` | IsoQuant 4.2.0 |
+| Guided Benchmark (`-G`) | **WEFT v0.14.1 `-G`** | WEFT v0.13.0 `-G` | StringTie 3 `-G` | IsoQuant 4.2.0 |
 |---|---:|---:|---:|---:|
-| Mouse PacBio / ONT R10.4 / R9.4 sims (15% held out) | **97.1 / 92.3 / 86.4** | 93.3 / 78.2 / 71.3 | 93.4 / 78.5 / 73.5 | 96.8 / 91.0 / 71.1 |
-| Thin annotation (1 isoform/gene, PB / R10.4 / R9.4) | **92.7 / 84.1 / 75.9** | 92.5 / 78.0 / 71.1 | 84.0 / 72.9 / 65.2 | 89.5 / 82.0 / 67.6 |
-| Coding-genes-only annotation (PB / R10.4 / R9.4) | **95.1 / 88.9 / 83.7** | 93.1 / 78.0 / 71.1 | 91.4 / 75.3 / 71.0 | 96.2 / 88.6 / 67.6 |
-| Six real human sets (30% held out, strict multi-protocol truth) | **54.4** | 38.8 | 43.6 | 46.7 (LR; WEFT 55.5) |
-| Annotated single-exon gene recall (PB / R10.4 / R9.4) | **94% / 91% / 88%** | 15% / 17% / 15% | 95% / 96% / 94% | 92% / 88% / 71% |
-| SIRV-Set 4 spike-ins (incomplete / complete / over-annotated) | **82.7** / 89.0 / 86.5 | 74.7 / 74.2 / 74.2 | 79.2 / **91.6** / **88.8** | — |
+| Mouse PacBio / ONT R10.4 / R9.4 sims (15% held out) | **97.1 / 92.3 / 86.6** | 93.3 / 78.2 / 71.3 | 93.4 / 78.5 / 73.5 | 96.8 / 91.0 / 71.1 |
+| Thin annotation (1 isoform/gene, PB / R10.4 / R9.4) | **92.7 / 83.9 / 77.1** | 92.5 / 78.0 / 71.1 | 84.0 / 72.9 / 65.2 | 89.5 / 82.0 / 67.6 |
+| Coding-genes-only annotation (PB / R10.4 / R9.4, v0.14.0) | **95.1 / 88.9 / 83.7** | 93.1 / 78.0 / 71.1 | 91.4 / 75.3 / 71.0 | 96.2 / 88.6 / 67.6 |
+| Six real human sets (30% held out, strict multi-protocol truth) | **54.3** | 38.8 | 43.6 | 46.7 (LR; WEFT 55.4) |
+| Annotated single-exon gene recall (PB / R10.4 / R9.4, v0.14.0) | **94% / 91% / 88%** | 15% / 17% / 15% | 95% / 96% / 94% | 92% / 88% / 71% |
+| SIRV-Set 4 spike-ins (incomplete / complete / over-annotated) | **80.4** / 89.0 / 86.9 | 74.7 / 74.2 / 74.2 | 79.2 / **91.6** / **88.8** | — |
 | 22 real WGS DNA libraries (true `-G` / adversarial decoy `-G`, spliced FPs) | **0 / 0** | 0 / 156,837 | — | — |
-| Speed & peak RAM vs StringTie `-G` (9 datasets, 8 threads) | **0.53× time / 0.45× RAM** | 0.38× / 0.37× | 1.00× / 1.00× | — |
+| Speed & peak RAM vs StringTie `-G` (9 datasets, 8 threads, v0.14.0) | **0.53× time / 0.45× RAM** | 0.38× / 0.37× | 1.00× / 1.00× | — |
 
-**Whole-genome reference-guided and hybrid open benchmark (paired same-host v0.13.0 vs v0.14.0 on 8 threads, exact intron-chain F1 and precision, GENCODE v46 / GRCm39, no `-G`):**
+**Whole-genome reference-guided and hybrid open benchmark (paired same-host v0.13.0 vs v0.14.1 on 8 threads; v0.14.1 is byte-identical to v0.14.0 without `-G`; exact intron-chain F1 and precision, GENCODE v46 / GRCm39):**
 
-| Open Dataset (ref-guided & hybrid) | WEFT v0.13.0 (paired) | **WEFT v0.14.0** | StringTie 3.0.3 | Scallop2 / IsoQuant |
+| Open Dataset (ref-guided & hybrid) | WEFT v0.13.0 (paired) | **WEFT v0.14.1** | StringTie 3.0.3 | Scallop2 / IsoQuant |
 |---|---:|---:|---:|---:|
 | WTC11 PacBio Iso-Seq | 16.68 (40.5% Pr, 53.9s, 266 MB) | **16.64** (41.6% Pr, 34.5s, **258 MB**) | 13.58 (48.4% Pr) | 12.69 (59.6% Pr, IsoQuant) |
 | WTC11 PacBio CapTrap | 12.58 (39.0% Pr, 48.1s, 202 MB) | **12.47** (39.6% Pr, 18.0s, **181 MB**) | 9.17 (55.0% Pr) | 8.21 (61.2% Pr, IsoQuant) |
@@ -301,11 +306,11 @@ Every run uses one binary with no dataset-specific tuning, head-to-head with Str
 - **Whole-genome WTC11 RAM & guided `-G` scaling (v0.14.0, 8 threads):** Unguided peak `VmHWM` RAM drops below v0.13.0 across all 15/15 official open datasets (WTC11 ONT dRNA 170 → 144 MB, PacBio Iso-Seq 266 → 258 MB, Illumina PE 262 → 230 MB, PE+PB hybrid 393 → 351 MB), while guided `-G` assembly runs in 0.53× StringTie `-G` wall time and 0.45× StringTie `-G` peak RAM.
 - **Zero false transcripts on core reference-guided & real-DNA nulls:** 0 false spliced transcripts across 22 real whole-genome DNA libraries and soybean gDNA (down from 301,664 in v0.12.0 and 116,886 in StringTie 3.0.3), 0 across 16 simulated genomic DNA libraries, 0 on planted 2–5-read recurrent GT-AG junctions (200 junctions), 0 on uniform unspliced background at 50K / 150K / 300K reads (both default and with decoy `-G`), 0 on smooth and clumpy depth gradients, 0 on real human intron-only 200K reads, and 0 on 1-read and 2-identical-read un-replicated BAMs. Across 5 distinct genome-partition hash seeds (`SALT = 0..4`) on real mESC PacBio Iso-Seq, mean pairwise isoform flip share is 4.77% unguided and 5.92% with `-G` (0.00% across repeated runs of the shipped binary).
 - **Determinism & symmetries:** Exact byte-identical GTF output across 1, 4, and 8 OpenMP threads as well as non-OpenMP serial builds, `@SQ` contig reversals, unsorted record/name shuffles, stranded UMI read-name renamings, GTF annotation row shuffles (`-G`), BGZF recompression levels (`-l 1` vs `-l 9`), mirrored genomes, and hybrid multi-BAM argument order swaps (WTC11 PE + ONT dRNA swap = 0 byte diff).
-- **De novo null calibration & symmetries:** Random DNA, base-permuted reads, 6-mer Markov reads, 80%–85% AT random DNA, all 12 benchmarked tandem periods (1 to 60), shuffled junctions, permuted barcodes, full reverse-complementation, and random per-pair mate swaps all give 0 false calls or 0 diffs; extreme 90%-AT random DNA (200K–600K pairs) can emit 3–11 contigs (6 on our 200K benchmark) and fresh tandem-repeat seeds emit rare single-contig calls (7 of 780 runs). 213/213 tests pass.
+- **De novo null calibration & symmetries:** Random DNA, base-permuted reads, 6-mer Markov reads, 80%–85% AT random DNA, all 12 benchmarked tandem periods (1 to 60), shuffled junctions, permuted barcodes, full reverse-complementation, and random per-pair mate swaps all give 0 false calls or 0 diffs; extreme 90%-AT random DNA (200K–600K pairs) can emit 3–11 contigs (6 on our 200K benchmark) and fresh tandem-repeat seeds emit rare single-contig calls (7 of 780 runs). 214/214 tests pass.
 
 <details><summary>Fixed internal constants</summary>
 
-WEFT exposes zero tuning knobs (no coverage, FPKM/TPM, or k-mer flags). Every benchmark used the same binary and these fixed defaults (in v0.14.0, empirical 0.5×/2× sweeps across all 17 new annotation-guided constants found 0 new cliffs (1 open null-boundary cliff remains from v0.13.0: `slips.hpp` `DEEP = 8`, below which 5-read planted junctions leak and above which 10-read planted junctions are suppressed); because fixed dimensionless defaults remain, we do not call WEFT "parameter-free".
+WEFT exposes zero tuning knobs (no coverage, FPKM/TPM, or k-mer flags). Every benchmark used the same binary and these fixed defaults (in v0.14.0–v0.14.1, empirical 0.5×/2× sweeps across the annotation-guided constants found 0 new cliffs; 1 open null-boundary cliff remains from v0.13.0: `slips.hpp` `DEEP = 8`, below which 5-read planted junctions leak and above which 10-read planted junctions are suppressed); because fixed dimensionless defaults remain, we do not call WEFT "parameter-free".
 
 **Core solver** (`weft_core.cpp`, `core.py`): FWER α = 0.01; bridge-swap threshold χ²(1, 0.99) = 6.635; NB dispersion φ (0.05 default; in UMI mode the front-end passes φ = 0.0, which the solver re-estimates empirically clamped to [0.02, 0.15] on branch-free loci or falls back to 0.05; single-exon background floor φ_bg ≥ 0.10); 3' decay cap γ ≤ 0.005 per bp; branching-fork structural weight 0.5 ln L (linear edges carry 0 bits); background jump cap 4 (eps floor 1e-3); dust path floor < 2.0 molecules; residual-flow proposal edge floor 2.0 (matching minimum transcript support), observed weight 0.15, step offset −0.5, uncapped O(V+E) multi-seed scan; locally bridged 2-opt scoped to observed spanning MEUs or the 96.9th-percentile paired-end insert length (top of 16 quantile bins), followed by a post-2-opt `< 2.0`-molecule dust prune in both reference and de novo modes; calibrated read-span phasing in non-PE reference loci with observed full-length `s->t` MEUs requires multi-exon proposals with `L_p <= max_ch_bin_bp` (reusing the 96.9th-percentile calibrated single-molecule read span; falling back to `>= 2`-node observed full-length proposals when DP is blocked) to be observed end-to-end; runtime guards: self-stopping CG bounded at `max(256, 4 * n_nodes)` (reference) or 256 (de novo), 120 EM steps, 6 Dinkelbach sweeps, suffix depth 12, diagonal NML guard above 64 isoforms, 2-opt skipped above 32 paths, bottom-16 backward pruning above 24 paths.
 
@@ -340,7 +345,7 @@ WEFT exposes zero tuning knobs (no coverage, FPKM/TPM, or k-mer flags). Every be
 @software{tarashansky2026weft,
   author  = {Tarashansky, Alexander},
   title   = {WEFT: Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembly},
-  version = {0.14.0},
+  version = {0.14.1},
   year    = {2026},
   url     = {https://github.com/openevidence/weft}
 }

@@ -1,3 +1,12 @@
+## v0.14.1 (2026-12-27)
+
+### Fixed
+- **Novel-isoform suppression under `-G` when a splice-novelty class is absent from the annotation (`genes.hpp`, `paths.hpp`, `taught.hpp`, `teacher.hpp`):** Models annotation completeness across four splice-novelty sorts (no shared introns, all introns shared, all splice sites shared, or novel splice sites) with per-sort calibration lines and molecule-explained combination detection (`Division::needed()`). Eliminates runaway collapse of well-supported novel isoforms when absent annotated isoforms dominate (27/27 simulated 3,000-gene stress samples now recover 98.5%–99.8% of novel isoforms vs 28% and 1% at 60 reads on 3/27 in v0.14.0, with fewer false calls 11.7 vs 14.2/sample; 224 additional missing-sort stress runs [7 sorts × 4 settings × 8 seeds on the trial sweep] recover 99%–100%; 0/44 spliced calls on real and decoy-`-G` WGS DNA; IsoQuant ONT R9.4 `-G` 86.4 → 86.6 and 1-isoform/gene ONT R9.4 `-G` 75.9 → 77.1, trading -0.21 pp on six real human `-G` sets 54.5 → 54.3, -0.1 pp on thin 1-isoform/gene ONT R10.4 84.0 → 83.9, and -2.3 / -0.2 / -0.9 pp on 4-library SIRV-Set 4 spike-ins [80.4 / 89.0 / 86.9]; 100% byte-identical without `-G` and in all *de novo* modes).
+- **GTF coordinate-parsing hardening (`guide.hpp`, `teacher.hpp`):** Guards `raw1 < 1` before subtracting `1` (eliminating synthetic `LLONG_MIN` UBSan underflow), rejects trailing non-numeric coordinate characters, resets line buffers on mid-line NUL bytes, tracks running `max_end` on nested malformed exons, and restores `law = before` if all backtracking halvings fail in `Held::learn()`.
+
+### Changed
+- **Test hygiene & documentation:** Added `test_a_sort_of_isoform_that_the_annotation_lacks_altogether` and `LLONG_MIN`/nested-exon GTF edge-case tests (`214/214` tests pass; ASan+UBSan+`-ftrivial-auto-var-init=pattern`+`_GLIBCXX_ASSERTIONS` clean; 0 warnings across GCC & Clang `-Wall -Wextra -Werror`).
+
 ## v0.14.0 (2026-12-27)
 
 ### Added
