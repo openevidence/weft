@@ -402,8 +402,9 @@ class Clues {
     }
 
   public:
+    // repeats: how much more often the two ends of a gap that is no intron are so alike than those of an intron
     Clues(const Sample& S_, const Likeness& L_, const Likeness::Both& both_, const array<double, Likeness::LENGTHS>& often,
-          double wrong, const vector<vector<Known>>& known_, int threads)
+          const array<double, Likeness::ALIKE>& repeats, double wrong, const vector<vector<Known>>& known_, int threads)
         : S(S_), L(L_), both(both_), known(known_), th(threads) {
         const int n = S.read.size();
         found.resize(2 * n);
@@ -545,9 +546,12 @@ class Clues {
         size_t many = 0, two_ = 0;
         for (auto& [k, o] : O) {
             // both ends together tell it from chance, but not from a gap that is no intron
-            const double a = o.side[0], b = o.side[1], odds = 1 / (1 / std::max({a, b, a * b / std::max(1e-30, o.prior)}) + o.other);
+            const auto& [t, left, right] = k;
+            const double a = o.side[0], b = o.side[1],
+                         gap = o.other * repeats[Likeness::level(Likeness::alike(S.G, t / 2, left, right))],
+                         odds = 1 / (1 / std::max({a, b, a * b / std::max(1e-30, o.prior)}) + gap);
             if (odds < 1) continue;
-            found[std::get<0>(k)].push_back({std::get<1>(k), std::get<2>(k), odds, std::max(1, o.n)});
+            found[t].push_back({left, right, odds, std::max(1, o.n)});
             ++many, two_ += a > 0 && b > 0;
         }
         LOG("%zu ends of reads may go on: beside known introns %.2f%% over one of these, %.3f%% over a new one and %.3f%% "

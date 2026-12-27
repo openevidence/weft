@@ -8,9 +8,11 @@
 #include "cells.hpp"
 #include "frames.hpp"
 #include "learn.hpp"
+#include "lone.hpp"
 #include "paths.hpp"
 #include "plain.hpp"
 #include "slips.hpp"
+#include "taught.hpp"
 #include "umis.hpp"
 
 namespace weft::rg {
@@ -70,13 +72,13 @@ static void loci(Exons& E, Fn fn) {
 struct Half {  // the transcripts that one half of the sample shows on one strand of a chromosome
     vector<u64> key;
     vector<Block> span;
-    vector<float> part;  // see Draft
+    vector<float> shown;  // the share of the depths at which it shows it; of one in the annotation, whether it does
     vector<Evidence> x;
     void add(const Draft& t) {
-        key.push_back(rg::key(t.exon)), span.push_back({t.exon[0].first, t.exon.back().second}), part.push_back(t.part),
-            x.push_back(t.x);
+        key.push_back(rg::key(t.exon)), span.push_back({t.exon[0].first, t.exon.back().second});
+        shown.push_back(t.x[evidence::KNOWN] != 0 ? t.shown : t.shown * visible(t.part)), x.push_back(t.x);
     }
-    void close() { key.shrink_to_fit(), span.shrink_to_fit(), part.shrink_to_fit(), x.shrink_to_fit(); }
+    void close() { key.shrink_to_fit(), span.shrink_to_fit(), shown.shrink_to_fit(), x.shrink_to_fit(); }
 };
 
 // The genes of the whole sample and the transcripts of its halves, by strand of a segment
@@ -191,7 +193,7 @@ static void learn(const vector<Transcript*>& T, Shown& W, const Sample& S, int t
             std::sort(other.begin(), other.end());
             for (size_t i = 0; i < h.key.size(); ++i) {
                 const int o = find(other, h.key[i]);
-                shown.push_back(o < 0 ? 0 : visible(r.part[o]));
+                shown.push_back(o < 0 ? 0 : r.shown[o]);
                 later.push_back(find(all, h.key[i]));
                 x.push_back(h.x[i]), parts.push_back(place(h.span[i].first, h.span[i].second)), way.push_back(v / 2);
             }
@@ -212,7 +214,8 @@ static void learn(const vector<Transcript*>& T, Shown& W, const Sample& S, int t
         for (int k : {evidence::DISTINCT, evidence::MEAN, evidence::TAKES, evidence::AROUND}) x[k] = x[k] - x[evidence::OWN];
         return x;
     };
-    for (auto& y : x) y = relative(y);
+    vector<u8> known(n);
+    for (size_t i = 0; i < n; ++i) known[i] = x[i][evidence::KNOWN] != 0, x[i] = relative(x[i]);
     const Examples X(x, parts, way, WAYS, th);
     vector<Evidence>().swap(x);
     const Examples::Way every = X.sorted(
@@ -240,19 +243,31 @@ static void learn(const vector<Transcript*>& T, Shown& W, const Sample& S, int t
             return trees > 0;
         });
     }
-    for (size_t i = 0; i < n; ++i) found[i] = shown[i] * label(i);
+    // One of the annotation is real: whether it lasts is no question
+    for (size_t i = 0; i < n; ++i) found[i] = shown[i] * (known[i] ? 1 : label(i));
     Learner learner(X);
     learner.fit(found, th);
     found.resize(std::max(n, T.size()));
     learner.apply(every, found, th);
     for (size_t t = 0; t < T.size(); ++t) T[t]->p = found[t];
+    if (S.guide.empty()) return;
+    const Examples::Way blind = X.sorted(  // the same transcripts as if none were annotated
+        T.size(),
+        [&](size_t i) {
+            Evidence y = relative(T[i]->x);
+            y[evidence::KNOWN] = 0;
+            return y;
+        },
+        [&](size_t i) { return whole[i]; }, [](size_t) { return true; });
+    learner.apply(blind, found, th);
+    for (size_t t = 0; t < T.size(); ++t) T[t]->blind *= found[t];
 }
 
 // The set that agrees best with another sample, in its transcripts and in its introns: as many of the likeliest ones as
 // make the product of both expected F1 largest. Where nothing can be found again every set agrees badly, so what is
 // reported must also be right more often than wrong. There one molecule is as likely a mistake as not, and every further
-// one halves that.
-static void choose(vector<Transcript*>& T, Shown& W) {
+// one halves that. Beside an annotation the question is which transcripts are real, and only they are asked
+static void choose(vector<Transcript*>& T, Shown& W, bool annotated) {
     std::stable_sort(T.begin(), T.end(), [](const Transcript* a, const Transcript* b) {
         return a->p != b->p ? a->p > b->p : a->depth > b->depth;
     });
@@ -271,7 +286,7 @@ static void choose(vector<Transcript*>& T, Shown& W) {
         });
         if (2 * sure <= n[0] + n[1]) break;
         const double f[2] = {2 * right[0] / (n[0] + real[0]), 2 * right[1] / (n[1] + real[1])};
-        if (f[0] * f[1] > best[0] * best[1]) best[0] = f[0], best[1] = f[1], many = n[0];
+        if (annotated ? f[0] > best[0] : f[0] * f[1] > best[0] * best[1]) best[0] = f[0], best[1] = f[1], many = n[0];
     }
     T.resize(many);
     for (auto* t : T) t->reported = true;
@@ -281,45 +296,6 @@ static void choose(vector<Transcript*>& T, Shown& W) {
         many, many ? T.back()->p : 0, best[0], best[1]);
 }
 
-// The introns of an annotation in GTF
-static void annotated(const string& path, Sample& S) {
-    struct Close {
-        void operator()(gzFile f) const { gzclose(f); }
-    };
-    std::unique_ptr<gzFile_s, Close> f(gzopen(path.c_str(), "rb"));
-    if (!f) fail("cannot open " + path, CANNOT_OPEN);
-    S.guide.assign(2 * S.chrom.size(), {});
-    std::map<pair<int, string>, vector<Block>> exon;  // by strand of a chromosome and name of the transcript
-    string line;
-    vector<char> some(1 << 16);
-    while (gzgets(f.get(), some.data(), some.size())) {
-        line += some.data();
-        if (line.back() != '\n' && !gzeof(f.get())) continue;
-        vector<string> v;
-        for (size_t at = 0; line[0] != '#' && v.size() < 9;) {
-            const size_t end = std::min(line.find('\t', at), line.size());
-            v.push_back(line.substr(at, end - at));
-            if (end == line.size()) break;
-            at = end + 1;
-        }
-        line.clear();
-        if (v.size() < 9 || v[2] != "exon" || (v[6] != "+" && v[6] != "-")) continue;
-        const auto c = S.number.find(v[0]);
-        const size_t name = v[8].find("transcript_id \""), begin = name + 15,
-                     end = name == string::npos ? name : v[8].find('"', begin);
-        const int from = atoi(v[3].c_str()) - 1, to = atoi(v[4].c_str());
-        if (c == S.number.end() || end == string::npos || from < 0 || to <= from) continue;
-        exon[{2 * c->second + (v[6] == "-"), v[8].substr(begin, end - begin)}].push_back({from, to});
-    }
-    for (auto& x : exon) {
-        auto& e = x.second;
-        std::sort(e.begin(), e.end());
-        for (size_t k = 0; k + 1 < e.size(); ++k)
-            if (e[k + 1].first > e[k].second) S.guide[x.first.first].push_back({e[k].second, e[k + 1].first});
-    }
-    for (auto& g : S.guide) std::sort(g.begin(), g.end()), g.erase(std::unique(g.begin(), g.end()), g.end());
-}
-
 struct Request {
     vector<string> in;            // BAM files
     string out, genome;           // GTF; FASTA, or none
@@ -327,6 +303,7 @@ struct Request {
     string matrix;                // molecules of the transcripts by cell; or none
     string every;                 // GTF: all transcripts that were considered, with their probabilities; or none
 };
+static string& last_warning_buf();
 static int assemble(const Request& R, const Cfg& cf) {
     if (R.in.empty() || R.out.empty()) fail("no file to read, or none to write", -1);
     if (!R.sequences.empty() && R.genome.empty()) fail("the sequences of the transcripts need the genome", -1);
@@ -335,15 +312,16 @@ static int assemble(const Request& R, const Cfg& cf) {
         const int th;
         ~Clean() { Own::free(th), tidy(); }
     } const clean{cf.th};
+    tidy();
     const auto store = Store::open();
-    Sample S = read_sample(R.in, R.genome, cf);
+    Sample S = read_sample(R.in, R.genome, R.guide, cf);
     if (S.cells) S.cells->sort();
     if (cf.umis) Umis::count(S, cf.th);
-    if (!R.guide.empty()) annotated(R.guide, S);
     tidy();
     Slips().correct(S, cf.th);
     tidy();
     Plain(S, cf.th);
+    if (!S.guide.empty()) Lone::find(S, cf.th);
     tidy();
     Shown W(cf, S);
     tidy();
@@ -362,27 +340,35 @@ static int assemble(const Request& R, const Cfg& cf) {
     const double unfinished = places ? kept / places : 0;
     LOG("for every molecule that is spliced at a site %.4f are not, on average", unfinished);
     for (auto* t : T) {
+        const double again = t->p, doublings = std::max(1.0, DOUBLINGS - t->x[evidence::AROUND] / std::log(2.0));
         // the other half misses n molecules with probability 2^-n, though the transcript is real; and an equal sample
         // shows the same mistakes again
-        t->p = std::min(1.0, t->p / (1 - std::exp2(-0.5 - std::max(1.0, t->own()))));
-        t->p *= t->real * std::max(0.0, 1 - unfinished * t->kept);
+        for (float* p : {&t->p, &t->blind}) {
+            *p = std::min(1.0, *p / (1 - std::exp2(-0.5 - std::max(1.0, t->own()))));
+            *p *= t->real * std::max(0.0, 1 - unfinished * t->kept);
+        }
+        // One of the annotation is real, and what keeps its introns is no unfinished molecule. It is in the sample if it
+        // shows itself in one of the doublings to come, each of which does so as often as another half
+        if (t->known()) t->p = t->real * (1 - std::pow(1 - again, doublings));
     }
-    // None of its molecules has all its introns: they are all broken, or it is made up of parts of others
+    // None of its molecules has all its introns: they are all broken, or it is made up of parts of others. How often
+    // molecules are not broken there is what the library makes expect, which weighs as much as one, and what others show
     for (auto* t : T) {
         if (t->full > 0 || !(t->whole > 0)) continue;
         const Block first = t->exon(0), last = t->exon(-1);
-        const double q = std::pow(
-            1 - W.ends.unbroken(t->length - (first.second - first.first), t->length - (last.second - last.first)),
-            t->whole);
-        t->p = q > 0 ? t->p * q / (t->p * q + 1 - t->p) : 0;
+        const double whole = W.ends.unbroken(t->length - (first.second - first.first), t->length - (last.second - last.first)),
+                     yes = whole + t->others[0], no = 1 - whole + std::max(0.0f, t->others[1] - t->others[0]),
+                     q = std::exp(log_gamma(no + t->whole) - log_gamma(no) + log_gamma(yes + no) - log_gamma(yes + no + t->whole));
+        for (float* p : {&t->p, &t->blind}) *p = q > 0 ? *p * q / (*p * q + 1 - *p) : 0;
     }
     if (!R.genome.empty() && !T.empty()) Frames::judge(T, S, cf.th);
+    if (!S.guide.empty()) Taught::judge(T, S, cf.th);
     auto lines = [&](vector<Line>&& v) {
         for (auto* t : T) v.emplace_back(t);
         return Lines(S, std::move(v));
     };
     if (!R.every.empty()) write(R.every, "", S, lines(single(S, T, 0)));
-    choose(T, W);
+    choose(T, W, !S.guide.empty());
     vector<Line> alone = single(S, T, 0.5);
     // fragments and whole molecules are taken from the sample at different rates: how different is found in turns
     double place = 1, whole = 0;
@@ -413,6 +399,9 @@ static int assemble(const Request& R, const Cfg& cf) {
     write(R.out, R.sequences, S, L);
     if (!R.matrix.empty()) Matrix::write(R.matrix, S, L, cf.D, cf.th);
     LOG("done");
+    if (L.v.empty() && S.raw_introns >= 10 && S.kept_introns == 0)
+        last_warning_buf() = "all " + std::to_string(S.raw_introns) +
+            " observed splice junctions were rejected (typical of genomic DNA or synthetic sequences lacking eukaryotic splice-site motifs).";
     return L.v.size();
 }
 
@@ -420,13 +409,19 @@ static inline string& last_error_buf() {
     static thread_local string msg;
     return msg;
 }
+static string& last_warning_buf() {
+    static thread_local string msg;
+    return msg;
+}
 static inline const char* last_error() { return last_error_buf().c_str(); }
+static inline const char* last_warning() { return last_warning_buf().c_str(); }
 
 // 0, or what went wrong: see Error; -1 for a request that makes no sense, -5 for anything else
 static int run(const vector<string>& in, const string& out, const string& genome, const string& sequences, int stranded,
                int threads, bool umis, const string& umi_tag, const string& cell_tag, const string& guide,
                const string& matrix, int* many) {
     last_error_buf().clear();
+    last_warning_buf().clear();
     Cfg cf;
     cf.th = std::max(1, threads), cf.stranded = stranded, cf.umis = umis, cf.cells = umis || !matrix.empty();
     if (umi_tag.size() == 2) cf.umi_tag = umi_tag;

@@ -29,7 +29,7 @@ static vector<Line> single(const Sample& S, const vector<Transcript*>& T, double
     vector<Line> v;
     for (auto& s : S.segment)
         for (auto& g : s.alone)
-            if (g.p >= least) exon[{s.chrom, g.strand}], v.emplace_back(s.chrom, g, -1 - (int)v.size());
+            if (g.p >= least && !g.known) exon[{s.chrom, g.strand}], v.emplace_back(s.chrom, g, -1 - (int)v.size());
     for (auto* t : T) {
         const auto e = exon.find({t->home->chrom, t->home->strand});
         if (e == exon.end()) continue;
@@ -90,7 +90,8 @@ static void write(const string& path, const string& sequences, const Sample& S, 
 #ifdef WEFT_VERSION_STR
     fprintf(f, "# WEFT v%s reference-guided isoform assembly\n", WEFT_VERSION_STR);
 #endif
-    fprintf(f, "# found_again: probability that another, independent sample shows the transcript\n");
+    fprintf(f, "# found_again: probability that another, independent sample shows the transcript%s\n",
+            S.guide.empty() ? "" : "; beside an annotation, that it is real");
     float most = 0;
     for (auto& t : L.v) most = std::max(most, t.rate);
     Sum all;  // as shares of the greatest rate, since rates can be as small as any number
@@ -102,10 +103,13 @@ static void write(const string& path, const string& sequences, const Sample& S, 
         const char s = S.strandless ? '.' : "+-"[t.strand];
         const int score = std::lround(1000 * t.p);
         const vector<Block> exon = t.exons();
+        const auto known = S.guide.called(t.chrom, t.strand, exon);
+        string more = t.own.empty() ? "" : " cross_cell_phased \"true\"; phasing_certified \"true\"; unphased_bridges \"0\";";
+        if (!known.transcript.empty()) more += " reference_id \"" + known.transcript + "\"; ref_gene_id \"" + known.gene + "\";";
+        if (!known.symbol.empty()) more += " ref_gene_name \"" + known.symbol + "\";";
         fprintf(f, "%s\tweft\ttranscript\t%d\t%d\t%d\t%c\t.\t%s cov \"%.3f\"; TPM \"%.3f\"; found_again \"%.4f\";%s\n", c,
                 exon[0].first + 1, exon.back().second, score, s, id.c_str(), t.cov,
-                all > 0 ? 1e6 * (t.rate / most) / all : 0.0, t.p,
-                t.own.empty() ? "" : " cross_cell_phased \"true\"; phasing_certified \"true\"; unphased_bridges \"0\";");
+                all > 0 ? 1e6 * (t.rate / most) / all : 0.0, t.p, more.c_str());
         for (size_t i = 0; i < exon.size(); ++i)
             fprintf(f, "%s\tweft\texon\t%d\t%d\t%d\t%c\t.\t%s exon_number \"%zu\";\n", c, exon[i].first + 1,
                     exon[i].second, score, s, id.c_str(), i + 1);

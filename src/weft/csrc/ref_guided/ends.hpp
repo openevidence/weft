@@ -26,6 +26,25 @@ class Ends {
         double shift = 0, scale = 0;   // for their sum, since what they say is in part the same
         TwoKinds kinds;                // places where molecules end by chance, and busy ones where more than that do
         Weights real{0, 0, 0};         // log odds that a busy place is an end of transcripts: w0 + w1 log molecules
+        // Places where transcripts do so by the annotation. If they do not in this sample, as many molecules do as beside
+        // the place, where one more is seen on as many bases as the library makes expect. If they do, it is a share of
+        // all, down to 1/1000, and every order of magnitude is as likely as any other
+        double use = 0;  // log odds that they do, before any molecule is seen
+        double by_chance(const Count& x) const {  // logarithm of the probability of so many molecules
+            const double k = x.near + 1, mean = k / (x.bases + 1 / std::max(1e-12, first * x.all)) * Exons::WIDE;
+            return log_gamma(x.most + k) - log_gamma(k) - log_gamma(x.most + 1) + k * std::log(k / (k + mean)) +
+                   (x.most > 0 ? x.most * std::log(mean / (k + mean)) : 0.0);
+        }
+        static double in_use(const Count& x) {
+            static constexpr int LEAST = 1000, STEPS = 64;
+            const double orders = std::log(LEAST);
+            if (x.most > 0)
+                return std::log(std::max(1e-300, 1 - beta_below(x.most, x.all - x.most + 1, 1.0 / LEAST)) / (x.most * orders));
+            double none = 1e-300;
+            for (int k = 0; k < STEPS; ++k) none += std::exp(-x.all * std::exp(-orders * (k + 0.5) / STEPS)) / STEPS;
+            return std::log(none);
+        }
+        double first = 1e-3;  // molecules break so often on a base, as a first guess
         double rate = std::log(1e-3);  // molecules break so often on a base: logarithm
     };
     Law law[2];
@@ -92,6 +111,7 @@ class Ends {
     }
     double odds(const Count& x, const Sample& S) const {
         const Law& l = law[x.side];
+        if (x.known) return l.use + l.in_use(x) - l.by_chance(x);
         const double busy = 1 / (1 + std::exp(-l.kinds.odds(x.most, x.all))), r = busy * real(l, x),
                      say = l.scale && !x.own ? l.shift + l.scale * says(l.word[fold(S, x)], codes(S.G, x)) : 0;
         return std::log(std::max(1e-300, r)) + say - std::log(std::max(1e-300, 1 - r));
@@ -106,8 +126,10 @@ class Ends {
                 double weight, say;  // as a teacher of the sequence
             };
             vector<Place> X;
+            vector<const Count*> told;  // by the annotation
             for (auto& x : all) {
-                if (x.side != side || x.all < DEEP) continue;
+                if (x.side == side && x.known) told.push_back(&x);
+                if (x.side != side || x.all < DEEP || x.known) continue;
                 // the larger its share, the more likely it is real, as a first guess
                 X.push_back({&x, fold(S, x), x.pass > 0, x.first,
                              x.own || !(x.most > 0) ? 0 : x.pass > 0 ? 1 - x.most / x.all : x.most / x.all, 0});
@@ -141,6 +163,18 @@ class Ends {
             const int round = l.kinds.learn(
                 X.size(), [&](size_t i) { return pair<double, double>(X[i].x->most, X[i].x->all); },
                 bases / broken / Exons::WIDE, busy, th);
+            l.first = std::max(1e-9, broken / std::max(1.0, bases));
+            for (int round_ = 0; round_ < 100; ++round_) {  // before any is seen, every second is in use
+                const double last = l.use;
+                const double n = sum<Sum>(told.size(), th, [&](size_t from, size_t to, Sum& s) {
+                    for (size_t i = from; i < to; ++i) s += 1 / (1 + std::exp(-odds(*told[i], S)));
+                });
+                l.use = std::log((n + 1) / (told.size() - n + 1));
+                if (std::fabs(l.use - last) <= 1e-3) break;
+            }
+            if (!told.empty())
+                LOG("transcripts %s at %.1f%% of %zu places inside exons where the annotation says so",
+                    side ? "end" : "begin", 100 / (1 + std::exp(-l.use)), told.size());
             // before any is seen, one busy place in so many is not real, which weighs as much as so many places
             l.real = {-std::log(ODD), 0, 0};
             vector<double> real(X.size());

@@ -29,9 +29,11 @@ enum {
     ENDS,       // log odds that a transcript ends where this one was cut, least over its ends
     INNER,      // log odds that others end or begin inside one of its exons, greatest
     TAKES,      // molecules that it gets if they are divided among all transcripts of the gene
+    KNOWN,      // 1 if it is in the annotation, -1 if only the annotation suggests it, and not the molecules by themselves
     N
 };
 }
+static constexpr double SOME = 1e-3;  // molecules: with fewer it has none
 static constexpr int SCALE = 1000;  // molecules of a gene: another sample has any depth up to it, and every order of
                                     // magnitude is as likely as any other
 static const double DOUBLINGS = std::log2(SCALE);
@@ -81,11 +83,17 @@ struct Transcript {
     float real = 1;                        // probability that all its introns are real, and the ends at which it was cut
     float kept = 0;                        // an intron that it keeps, or in which it begins or ends: spliced molecules for one that is not
     float whole = 0, full = 0;             // whole molecules that it gets, and those that have all its introns
+    float others[2] = {0, 0};              // if there are none: those that go as far, but over other introns, and all of these
     float p = 0;                           // probability that another sample shows it
+    float blind = 1;                       // the same if the annotation did not hold it; before that, what of `real` is left then
     bool begins = false, stops = false;    // where whole molecules begin, or end, while others pass
     bool reported = false;
     bool foreign = false;                  // its gene is one of its own kind, see Trust
+    bool helped = false;                   // without the annotation one of its introns would be taken for a mistake
+    bool told = false;                     // only the annotation suggests it, not the molecules by themselves; then
+    float shown = 1;                       // the probability that they show it nevertheless
     double own() const { return std::exp((double)x[evidence::OWN]); }
+    bool known() const { return x[evidence::KNOWN] != 0; }
     Block exon(int k) const;  // in the direction of transcription; from the end if negative
     vector<Block> exons() const;  // along the chromosome
 };
@@ -110,7 +118,7 @@ class Division {
 
   public:
     array<vector<double>, 2> part;  // fragments and whole molecules that they get
-    vector<double> full;            // molecules with all their introns
+    vector<double> full, complete;  // molecules with all their introns, and the whole ones among them
     Division(int n_, const vector<array<float, 2>>& b) : n(n_), breaks(b), at(n_) {}
     void add(const Block* run, int runs, bool begins, bool stops, double places_) {  // a transcript, before any molecule
         const int r = path.size();
@@ -123,7 +131,7 @@ class Division {
             for (int i = run[k].first; i <= run[k].second; ++i) on(i);
         const int end = path[r].size() - 1;
         if (stops) on(n - 1);
-        places.push_back(places_), full.push_back(0);
+        places.push_back(places_), full.push_back(0), complete.push_back(0);
         inner.push_back({begins + run[0].second - run[0].first, end - (run[runs - 1].second - run[runs - 1].first)});
     }
     void count(const int* q, int l, double fragments, double wholes) {
@@ -135,7 +143,8 @@ class Division {
             const int a = x.second, b = t.size() - a - l;
             if (b < 0 || !std::equal(q, q + l, t.begin() + a)) continue;
             const bool first = !a || (begins && !t[a - 1]), last = !b || (stops && t[a + l] == n - 1);
-            if (a <= inner[x.first].first && a + l > inner[x.first].second) full[x.first] += fragments + wholes;
+            if (a <= inner[x.first].first && a + l > inner[x.first].second)
+                full[x.first] += fragments + wholes, complete[x.first] += wholes;
             v[0].push_back({x.first, 1});
             v[1].push_back({x.first, (first ? 1 : breaks[begins ? 0 : q[0]][0]) *
                                          (last ? 1 : breaks[stops ? n - 1 : q[l - 1]][1])});
@@ -210,7 +219,8 @@ class Gene {
             fn(*std::lower_bound(spliced.begin(), spliced.end(), Block(run[k].second, run[k + 1].first),
                                  [](const Spliced& a, const Block& b) { return Block(a.from, a.to) < b; }));
     }
-    // The molecules are divided among the reported transcripts. One that gets none of them is no longer reported
+    // The molecules are divided among the reported transcripts. One that gets none of them is no longer reported, unless
+    // the annotation holds it: that others explain its molecules as well is known by then
     Yield share(const Sample& S, double place, double whole) {
         Division D(node.size(), breaks);
         vector<Transcript*> R;
@@ -231,7 +241,7 @@ class Gene {
         for (size_t r = 0; r < R.size(); ++r) {
             const double n[2] = {D.part[0][r], D.part[1][r]};
             all += rg::share(S, R[r]->length, n, place, whole, R[r]->rate, R[r]->cov);
-            R[r]->reported = n[0] + n[1] >= 1e-3;
+            R[r]->reported = R[r]->known() || n[0] + n[1] >= SOME;
         }
         return all;
     }

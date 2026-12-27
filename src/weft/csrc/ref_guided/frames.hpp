@@ -75,7 +75,11 @@ class Frames {
             for (int i = W.at[k]; i < W.at[k + 1]; ++i) {
                 Transcript& t = *T[W.number[i]];
                 if (t.foreign) continue;  // of another kind than those that taught this
-                t.p = 1 / (1 + std::exp(-odds(t.p) - s[0][i] + learner.base(k)));  // what it adds to the base rate
+                auto judged = [&](double p) {  // by what it adds to the base rate
+                    return 1 / (1 + std::exp(-odds(p) - s[0][i] + learner.base(k)));
+                };
+                t.blind = judged(t.blind);
+                if (!t.known()) t.p = judged(t.p);
             }
         LOG("reading frames");
     }

@@ -81,6 +81,15 @@ struct Examples_ {
         using namespace evidence;
         return M == N ? (x[OWN] + (x[TAKES] + x[DISTINCT]) / 2) / std::log(2.0) : 0;
     }
+    // Log odds before any tree is grown: a + k n, by something that is known about an example. This law counts as one
+    // example. For molecules: an independent draw misses what was seen n times with probability 2^-n; and one molecule is
+    // as likely a mistake as not, and every further one halves that, too. So what was seen once is found again in 1 of 4
+    // cases, and what was seen twice in 9 of 16
+    struct Start {
+        double a = -std::log(3.0), k = std::log(9 / 7.0) + std::log(3.0);
+        float (*n)(const Known&) = log2n;
+    };
+    const Start start;
     // Some of these, or others: what is known about each, and its part of the genome, if it is one of them
     template <class What, class Part, class Is>
     Way sorted(size_t n, What what, Part part, Is is) const {
@@ -93,7 +102,7 @@ struct Examples_ {
         auto next = W.at;
         for (size_t i = 0; i < n; ++i)
             if (is(i)) W.number[next[part(i) % FOLDS]++] = i;
-        for (int k = 0; k < m; ++k) W.n[k] = log2n(what(W.number[k]));
+        for (int k = 0; k < m; ++k) W.n[k] = start.n(what(W.number[k]));
         for (int f = 0; f < M; ++f) {
             W.column[f].resize(m);
             for (int k = 0; k < m; ++k)
@@ -101,8 +110,9 @@ struct Examples_ {
         }
         return W;
     }
-    Examples_(const vector<Known>& x, const vector<u8>& part, const vector<u8>& from, int ways, int th)
-        : way(ways) {
+    Examples_(const vector<Known>& x, const vector<u8>& part, const vector<u8>& from, int ways, int th,
+              const Start& s = Start())
+        : way(ways), start(s) {
         (void)th;
         const size_t n = x.size();
 #pragma omp parallel for schedule(dynamic, 1) num_threads(th)
@@ -186,11 +196,9 @@ class Learner_ {
         gradient(s, y_, begin, scale(W), g);
         gradient(s + end, y_ + end, W.at[FOLDS] - end, scale(W), g + end);
     }
-    // Logistic regression on the number of molecules. An independent draw misses what was seen n times with probability
-    // 2^-n; and one molecule is as likely a mistake as not, and every further one halves that, too. So what was seen once
-    // is found again in 1 of 4 cases, and what was seen twice in 9 of 16. That law counts as one example.
-    static void start(Model& m, const vector<float>& n, const vector<float>& y, int from, int to) {  // without these
-        const double a0 = -std::log(3.0), k0 = std::log(9 / 7.0) - a0;
+    // Logistic regression for the start, without these
+    void start(Model& m, const vector<float>& n, const vector<float>& y, int from, int to) const {
+        const double a0 = X.start.a, k0 = X.start.k;
         auto all = [&](double a, double k) {
             Sum l;
             for (int i = from ? 0 : to; i < (int)n.size(); i = i + 1 == from ? to : i + 1) {
@@ -255,8 +263,11 @@ class Learner_ {
     struct Rows {  // what a thread keeps from one tree to the next
         vector<int> row, other;
     };
-    // More molecules at its weakest intron never speak against a transcript, nor does a larger share of different ones
-    static constexpr bool rises(int f) { return M == evidence::N && (f == evidence::OWN || f == evidence::DISTINCT); }
+    // More molecules at its weakest intron never speak against a transcript, nor does a larger share of different ones,
+    // nor that it is known already
+    static constexpr bool rises(int f) {
+        return M == evidence::N && (f == evidence::OWN || f == evidence::DISTINCT || f == evidence::KNOWN);
+    }
     // One tree on the gradients, leaf by leaf where it gains most. Both sides of a split keep at least the square root
     // of the information in the examples. Sums are integers, so their order does not matter.
     void grow(int k, const Hist& root) {

@@ -10,6 +10,7 @@
 #include "regress.hpp"
 #include "sweep.hpp"
 #include "tails.hpp"
+#include "teacher.hpp"
 
 namespace weft::rg {
 
@@ -84,7 +85,7 @@ class Slips {
         int left, right;
         u64 key = 0;  // of its place, the same for its mirror image
         Likeness::Sites sites;
-        float all = 0;                 // its reads
+        float all = 0, moved = 0;      // its reads, and those of them that the annotation put here
         int parent = -1, far = -1;     // a stronger one beside it; one that shares a site farther off
         int top5 = -1, top3 = -1;      // the strongest one that shares the site, if it is stronger
         int to = -1;                   // the one that its reads belong to, -2: none
@@ -94,7 +95,7 @@ class Slips {
         float taught = 0;              // how much it, and those with the same bases, told about these and about lengths
         float doubt5 = 1, doubt3 = 1;  // of its sites: that of a stronger, real intron is real
         float astray = 0;              // doubt that the stronger one beside it is real
-        float real = 1;
+        float real = 1, blind = 1;     // probability that it is real; the same if the annotation did not hold it
         Kinds::Counts kinds{};  // of its reads, by the right bases beside it
         u8 alike = 0;           // see Likeness
         u8 group = 3 * BINS;
@@ -187,10 +188,12 @@ class Slips {
     array<double, Likeness::LENGTHS> length{};
     double lengths = 0;  // of so many introns
     array<double, Likeness::ALIKE> alike{};
+    array<double, Likeness::ALIKE> repeats{};  // how much more often a mistake with none beside has ends so alike
     array<double, Kinds::N> usual[2];  // reads by kind before an intron is seen: at a real one, and at a wrong place by chance
     array<double, Kinds::N> seen{};    // reads of the main introns by kind
     Kinds clean;  // the law of the former, but for a share of the main introns whose reads look like the latter
     double unlike = Laws::ODD;
+    Kinds noise;  // the law for mistakes, as learned in the end
     double copies = 0;  // introns of genes that were copied without them, see lasting
     array<double, 3> doubt{1, 1, 1};  // shares of all molecules, by the doubt of their place
     bool genome = false;
@@ -204,7 +207,7 @@ class Slips {
     }
     struct Seen {  // reads of one kind at an intron
         int left, right, kind;
-        u32 n;
+        u32 n, moved;  // so many; and of these the annotation put so many there
         bool operator<(const Seen& o) const { return std::tie(left, right, kind) < std::tie(o.left, o.right, o.kind); }
     };
     static void together(vector<Seen>& v) {
@@ -212,7 +215,7 @@ class Slips {
         size_t w = 0;
         for (auto& x : v)
             if (w && !(v[w - 1] < x))
-                v[w - 1].n += x.n;
+                v[w - 1].n += x.n, v[w - 1].moved += x.moved;
             else
                 v[w++] = x;
         v.resize(w), v.shrink_to_fit();
@@ -222,8 +225,11 @@ class Slips {
         for (size_t i = 0; i < M.size(); ++i)
             if (M.strand(i) < 2)
                 introns(M, i, [&](u32 b) {
-                    const int kind = M.right[b] == Molecules::UNTOLD ? -1 : M.right[b] + M.doubt(i) * Kinds::ONE;
-                    v[M.strand(i)].push_back({M.block[b].second, M.block[b + 1].first, kind, M.copies[i]});
+                    const u8 r = M.right[b];
+                    const bool told = r != Molecules::UNTOLD, moved = told && r & Molecules::MOVED;
+                    v[M.strand(i)].push_back({M.block[b].second, M.block[b + 1].first,
+                                              told ? r % Molecules::MOVED + M.doubt(i) * Kinds::ONE : -1, M.copies[i],
+                                              moved ? M.copies[i] : 0});
                 });
         for (int s : {0, 1}) together(v[s]);
     }
@@ -240,7 +246,7 @@ class Slips {
             x.left = v[i].left, x.right = v[i].right;
             array<u32, Kinds::N> n{};
             for (; i < v.size() && v[i].left == x.left && v[i].right == x.right; ++i) {
-                x.all += v[i].n;
+                x.all += v[i].n, x.moved += v[i].moved;
                 if (v[i].kind >= 0) n[v[i].kind] += v[i].n, x.told = true;
             }
             x.kinds = Kinds::bins(n);
@@ -502,7 +508,7 @@ class Slips {
             for (auto& x : T[t]) {
                 x.known = Likeness::read(S.G, t / 2, x.left, x.right, t % 2, x.sites);
                 if (x.known) x.alike = Likeness::alike(S.G, t / 2, x.left, x.right);
-                x.guided = !S.guide.empty() && std::binary_search(S.guide[t].begin(), S.guide[t].end(), Block(x.left, x.right));
+                x.guided = S.guide.shows(t / 2, t % 2, Block(x.left, x.right));
             }
         });
         for (auto& t : T)
@@ -619,7 +625,7 @@ class Slips {
         float real = 0;
         int pair;
         u8 five, three, length, alike;
-        bool known, told, once, guided, own;
+        bool known, told, once, own;
         Kinds::Counts kinds;
     };
     // What speaks for a real intron in its reads, its sites and its length
@@ -627,7 +633,7 @@ class Slips {
         Case c{};
         c.kinds = x.kinds;
         c.x = &x, c.u = std::log(x.all), c.v = x.v, c.clean = clean.log_(c.kinds);
-        c.known = x.known, c.told = x.told, c.once = x.all == 1, c.guided = x.guided, c.own = x.own;
+        c.known = x.known, c.told = x.told, c.once = x.all == 1, c.own = x.own;
         doubts(c);
         if (!c.known) return c;
         c.five = Likeness::di5(x.sites), c.three = Likeness::di3(x.sites), c.length = Likeness::bin(x.right - x.left),
@@ -701,8 +707,8 @@ class Slips {
         const int first = G.c[from].pair;  // found: from this one on
         for (size_t i = from; i < to; ++i) {
             Case& x = G.c[i];
-            const double b = L.chance.log_(x.kinds), top = std::max((double)x.clean, b), s = std::exp(x.clean - top),
-                         t = std::exp(b - top), r = (1 - L.odd[0]) * s + L.odd[0] * t,
+            const double noise = L.chance.log_(x.kinds), top = std::max((double)x.clean, noise), s = std::exp(x.clean - top),
+                         t = std::exp(noise - top), r = (1 - L.odd[0]) * s + L.odd[0] * t,
                          m = (1 - L.odd[1 + lone]) * t + L.odd[1 + lone] * s;
             double p = lone ? G.alone[x.pair].share : G.pair[x.pair].share;
             // Beside a mistake it is real only if it would also be without that one: both can come from the same true
@@ -715,9 +721,8 @@ class Slips {
                                          : 0,
                          right = x.ends + x.doubt5 * (x.two5 + (x.own ? 0 : x.at5)) +
                                  x.doubt3 * (x.two3 + (x.own ? 0 : x.at3)) + x.stretch * x.far,
-                         // the sequence does not speak against an intron that is annotated
-                         A = p * r * std::exp(std::min(300.0, x.guided ? std::max(0.0, right - wrong) : right - wrong)),
-                         B = (1 - p) * m, all = A + B, y = A / all, w = B / all;
+                         A = p * r * std::exp(std::min(300.0, right - wrong)), B = (1 - p) * m, all = A + B, y = A / all,
+                         w = B / all;
             x.real = y;
             S.all += std::log(all) + top + wrong;
             if (!lone) S.all += G.pair[x.pair].all;
@@ -727,7 +732,7 @@ class Slips {
                 for (int k = 0; k <= Kinds::N; ++k) S.chance[k][x.kinds[k]] += w - h + f;
                 S.odd += h, S.n += w;
             }
-            if (x.known && !x.guided)
+            if (x.known)
                 S.five[x.five] += w * x.doubt5, S.three[x.three] += w * x.doubt3,
                     S.pair[x.five * 16 + x.three] += w * two, S.length[x.length] += w * x.stretch,
                     S.alike[lone][x.alike] += w;
@@ -951,18 +956,71 @@ class Slips {
             before = la;
         }
         each(doubts);
+        if (genome)
+            for (int k = 0; k < Likeness::ALIKE; ++k) repeats[k] = alike[k] > 0 ? L.alike[1][k] / alike[k] : 1.0;
+        noise = L.chance, noise.prepare();
         step(G, L, threads);
         each([](Case& c) { c.x->real = c.real; });
         return rounds + 1;
     }
+    // What is known about an intron, if an annotation teaches which ones are real
+    struct Look {
+        enum { ODDS, MANY, RATIO, PAIRS, SITE5, SITE3, ALIKE, GROUP, LENGTH, READS, RIGHT, NONE, ALL, SURE, DOUBT5, DOUBT3, ASTRAY, MAIN, N };
+        typedef array<Short, N> Known;
+    };
+    Look::Known look(const Junction& x) const {
+        Look::Known k;
+        k.fill(0);
+        const double p = std::min(1 - 1e-4, std::max(1e-4, (double)x.real));
+        k[Look::ODDS] = std::log(p / (1 - p)), k[Look::MANY] = std::log(x.all), k[Look::RATIO] = x.v;
+        k[Look::GROUP] = x.group, k[Look::LENGTH] = std::log(x.right - x.left), k[Look::MAIN] = x.main;
+        k[Look::DOUBT5] = x.doubt5, k[Look::DOUBT3] = x.doubt3, k[Look::ASTRAY] = x.astray;
+        if (x.known)
+            k[Look::PAIRS] = both.pairs(Likeness::di5(x.sites), Likeness::di3(x.sites), x.taught), k[Look::SITE5] = x.like5,
+            k[Look::SITE3] = x.like3, k[Look::ALIKE] = x.alike;
+        if (!x.told) return k;
+        double all = 0, right = 0, none = 0, most = 0, sure = 0;  // of its reads, by the right bases beside it
+        for (int i = 0; i < Kinds::N; ++i) {
+            const double n = Kinds::value(x.kinds[i]);
+            const int r = i % Kinds::ONE;
+            all += n, right += n * r, none += n * !r, most += n * (r + 1 == Kinds::ONE), sure += n * (i < Kinds::ONE);
+        }
+        k[Look::READS] = clean.log_(x.kinds) - noise.log_(x.kinds);
+        k[Look::RIGHT] = right / all, k[Look::NONE] = none / all, k[Look::ALL] = most / all, k[Look::SURE] = sure / all;
+        return k;
+    }
+    void taught(const Sample& S, vector<Table>& T, int threads) const {
+        vector<Junction*> X;
+        vector<Look::Known> x;
+        vector<u8> parts;
+        vector<Asked> asked;
+        for (int t = 0; t < (int)T.size(); ++t)
+            for (auto& j : T[t]) {
+                X.push_back(&j), x.push_back(look(j));
+                asked.push_back({j.guided, S.guide.crossed(t / 2, t % 2, {j.left, j.right})});
+                parts.push_back(part(S.chrom[t / 2], S.size[t / 2], j.left, j.right));
+            }
+        if (X.empty()) return;
+        Held held;
+        const vector<float> real = teach<Look::ODDS>(std::move(x), parts, asked, X.size(), held, threads);
+        Sum before, after;
+        for (size_t i = 0; i < X.size(); ++i) {
+            if (!asked[i].known) before += X[i]->real, after += real[i];
+            X[i]->blind = real[i], X[i]->real = asked[i].known ? held.after(real[i], asked[i]) : real[i];
+        }
+        LOG("the annotation holds %.2f%% of the real introns, and %.2f%% of those that overlap others of it; of the mistakes %.4f "
+            "as large shares; of those that it lacks %.0f are real, by what it teaches, and %.0f without it",
+            100 * held.real({}), 100 * held.real({false, 1}), held.wrong({}) / held.real({}), (double)after, (double)before);
+    }
     // Genes were copied without their introns, too. Where the genome lacks such a copy, reads of it, which are no reads of
     // a transcript, show the introns of the gene: in genomic DNA up to one for so many covered bases. Of the introns that
-    // look real only those beyond this number must be so. Returns their share
+    // look real only those beyond this number must be so. Returns their share. Those do not count where an annotation put
+    // most of the reads: whether these are of transcripts at all they must show by themselves
     static constexpr double COPY = 5e5;
     double lasting(const vector<Table>& T) const {
         Sum real;
         for (auto& t : T)
-            for (auto& x : t) real += x.real;
+            for (auto& x : t) real += 2 * x.moved < x.all ? x.real : 0;
         LOG("%.0f introns look real; up to %.0f of them can come from copies of genes", (double)real, copies);
         return std::max(0.0, 1 - copies / std::max(1e-9, (double)real));
     }
@@ -1051,9 +1109,12 @@ class Slips {
         }
         if (genome) look(S, T, threads);
         const int rounds = settle(T, order, threads);
-        const double share = genome ? lasting(T) : 1;
+        const double share = S.lasting = genome ? lasting(T) : 1;
         for (auto& t : T)
-            for (auto& x : t) x.real *= share;
+            for (auto& x : t) x.blind = x.real;
+        if (!S.guide.empty()) taught(S, T, threads);
+        for (auto& t : T)
+            for (auto& x : t) x.real *= share, x.blind *= share;
         size_t all = 0, wrong = 0, moved = 0, cuts = 0;
         for (int k = 0; k < 2 * n; ++k) {
             auto& t = T[k];
@@ -1068,6 +1129,7 @@ class Slips {
                 if (p >= 0 && std::abs(t[p].left - x.left) <= NEAR && std::abs(t[p].right - x.right) <= NEAR) x.to = p;
             }
         }
+        S.raw_introns = all, S.kept_introns = all - wrong;
         vector<vector<Trust>> fresh(2 * n);  // introns that only the ends of reads show
         if (genome) {
             tidy();
@@ -1081,11 +1143,11 @@ class Slips {
             double right = 0;
             for (int k = Kinds::ONE - 1; k < Kinds::N; k += Kinds::ONE) right += seen[k] + usual[0][k];
             const double wrong = 1 - std::pow(right / all, 0.5 / Reads::RIGHT);
-            const Clues C(S, mainly, both, length, std::min(0.1, std::max(1e-3, wrong)), known, threads);
+            const Clues C(S, mainly, both, length, repeats, std::min(0.1, std::max(1e-3, wrong)), known, threads);
             for (int t = 0; t < 2 * n; ++t)
                 for (auto& x : C.found[t]) {
                     const double p = share * x.odds / (1 + x.odds);
-                    if (p >= 0.5) fresh[t].push_back({x.left, x.right, (float)p, (float)x.ends});
+                    if (p >= 0.5) fresh[t].push_back({x.left, x.right, (float)p, (float)x.ends, (float)p});
                 }
         }
         size_t onward = 0;
@@ -1136,15 +1198,21 @@ class Slips {
                 N.part(M, i, &b[from], end - from, x);
             };
             int from = 0;
-            if (M.strand(i) < 2 && n > 1) {
-                const Table& t = T[M.strand(i)];
+            int side = M.strand(i);
+            if (side > 1 && n > 1 && on && M.ends[i]) {  // where it goes on may tell its strand, for its introns too
+                int gap = cut;
+                longer = b, on->extend(longer, gap, side, M.ends[i], M.tail.data() + M.at[i]);
+            }
+            if (side < 2 && n > 1) {
+                const Table& t = T[side];
                 to.assign(n, -1);
                 for (int k = 0; k + 1 < n; ++k) {
                     if (k + 1 == cut) continue;
                     const Block v(b[k].second, b[k + 1].first);
-                    to[k] = std::lower_bound(t.begin(), t.end(), v, [](const Junction& x, const Block& y) {
-                                return std::tie(x.left, x.right) < std::tie(y.first, y.second);
-                            })->to;
+                    const auto x = std::lower_bound(t.begin(), t.end(), v, [](const Junction& x, const Block& y) {
+                        return std::tie(x.left, x.right) < std::tie(y.first, y.second);
+                    });  // none that shows its strand by itself may have this one: then nothing speaks for it
+                    to[k] = x != t.end() && Block(x->left, x->right) == v ? x->to : -2;
                 }
                 auto place = [&](int k) {
                     Block x = b[k];
@@ -1237,7 +1305,7 @@ class Slips {
                          x != t.end() && x->left < r.to; ++x)
                         if (x->to == -1)
                             S.segment[r.segment].trust[s].push_back(
-                                {x->left, x->right, (float)x->real, (float)x->all, x->own});
+                                {x->left, x->right, (float)x->real, (float)x->all, x->blind, x->own});
                     auto& v = S.segment[r.segment].trust[s];
                     for (auto& x : fresh[2 * c + s])
                         if (x.left >= r.from && x.left < r.to) v.push_back(x);

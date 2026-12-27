@@ -132,7 +132,7 @@ class Own {
 // Memory that is free goes back to the system: large pieces at once, and small ones between two steps
 static inline void tidy() {
 #ifdef __GLIBC__
-    static const bool large = mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    static const bool large = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
     (void)large;
     malloc_trim(0);
 #endif

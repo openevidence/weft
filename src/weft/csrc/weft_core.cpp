@@ -4126,6 +4126,10 @@ const char* weft_ref_last_error() {
     return weft::rg::last_error();
 }
 
+const char* weft_ref_last_warning() {
+    return weft::rg::last_warning();
+}
+
 }  // extern "C"
 
 #ifdef WEFT_PYTHON_EXTENSION

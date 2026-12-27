@@ -1,5 +1,6 @@
 // The sample: sequenced molecules on every chromosome, and what is measured over all of them.
 #pragma once
+#include "guide.hpp"
 #include "reads.hpp"
 
 namespace weft::rg {
@@ -16,16 +17,18 @@ struct Cfg {
 struct Trust {  // probability that an intron of the reads is real
     int left, right;
     float real, reads;
+    float blind = 0;   // the same probability if no annotation were given
     bool own = false;  // its gene has splice sites of its own, see Slips
     bool operator<(const Trust& o) const { return std::tie(left, right) < std::tie(o.left, o.right); }
 };
 
 struct Alone {  // a gene without introns
     int lo, hi, strand;
-    int track;          // the strand of the molecules that show it, 2 if they do not tell
+    int track;          // the strand of the molecules that show it, 2 if they do not tell; 3 if the annotation does
     int before, after;  // where the exons of others end and begin that lie beside it in the same covered sequence
     double n[2];        // fragments, and whole molecules
     double p;           // probability
+    bool known = false; // the annotation has it, and that one is reported
 };
 
 // A piece of a chromosome that no molecule leaves, once their introns are judged
@@ -102,7 +105,7 @@ struct Sample {
     vector<vector<Coded>> read;  // by chromosome, before their introns are judged
     vector<Segment> segment;     // and after that
     std::unique_ptr<Cells> cells;           // if they are of interest
-    vector<vector<Block>> guide;            // introns of an annotation, by strand of a chromosome, if one is given
+    Guide guide;                            // an annotation, if one is given
     bool strandless = false;                // nothing tells the strand of the transcripts: all are written without one
     double length = 200;         // mean length of a molecule, as far as it is seen
     double fragment = 200;       // the same for pairs and short reads
@@ -110,6 +113,8 @@ struct Sample {
     double wrong = 0.01;         // share of the aligned bases that differ from the genome
     double whole = 0;            // mean length of the reads that show a whole molecule
     double wholes = 0;           // how many of these there are for one fragment per place on their transcripts
+    double lasting = 1;          // share of the introns that look real that must be real, see Slips: none in genomic DNA
+    size_t raw_introns = 0, kept_introns = 0;  // observed distinct spliced junctions and surviving real ones
     vector<double> lengths;      // how often pairs and short reads have each length
     vector<double>
         places_;  // number of places for one of these on a transcript, by its length: for those that fit on it
@@ -229,7 +234,7 @@ static void read_file(const string& path, const Cfg& cf, Sample& S, Reads::Count
     {
         Bam B(path, cf.th);
         number = chromosomes(B, path, S);
-        v = Reads(B, S.G, number, S.cells.get(), cf.D, cf.th).all(B, C);
+        v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th).all(B, C);
     }
     all.add(C);
     const double spliced = C.spliced[0] + C.spliced[1];
@@ -252,7 +257,7 @@ static void read_file(const string& path, const Cfg& cf, Sample& S, Reads::Count
         for (auto& x : v[c]) S.read[number[c]].push_back(std::move(x));
 }
 
-static Sample read_sample(const vector<string>& paths, const string& genome, const Cfg& cf) {
+static Sample read_sample(const vector<string>& paths, const string& genome, const string& guide, const Cfg& cf) {
     static constexpr int LONG = Reads::LONG;
     Sample S;
     Reads::Count C;
@@ -264,6 +269,7 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
             if (S.G.size(c) && S.G.size(c) != S.size[c])
                 fail("chromosome " + S.chrom[c] + " has another length in the genome");
     }
+    if (!guide.empty()) S.guide.read(guide, S.number, S.chrom.size());
     for (auto& p : paths) read_file(p, cf, S, C);
     if (paths.size() > 1) gather(S.read, nullptr, cf.cells, cf.th);
     const auto& l = C.length;

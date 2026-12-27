@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import warnings
 import tempfile
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
@@ -32,7 +33,9 @@ class AssembledTranscript:
     phasing_certified: bool
     n_unphased_bridges: int
     cross_cell_phased: bool = False
-    found_again: float = 1.0
+    found_again: float = 1.0  # probability that another sample shows it; beside an annotation, that it is real
+    reference_id: str = ""  # the annotated transcript with the same introns, if there is one, and its gene
+    ref_gene_id: str = ""
 
 
 def _is_binary_bam(path: str) -> bool:
@@ -73,6 +76,8 @@ def _parse_gtf_transcripts(gtf_path: str) -> List[AssembledTranscript]:
                     n_unphased_bridges=int(attrs.get("unphased_bridges", "0")),
                     cross_cell_phased=(attrs.get("cross_cell_phased", "false") == "true"),
                     found_again=float(attrs.get("found_again", "1.0")),
+                    reference_id=attrs.get("reference_id", ""),
+                    ref_gene_id=attrs.get("ref_gene_id", ""),
                 )
                 tx_map[tid] = tx
                 tx_order.append(tid)
@@ -117,7 +122,8 @@ def assemble_reference(
     umi_tag, cb_tag : str
         BAM tags for UMI and cell barcode (default `"UB"`, `"CB"`).
     guide_gtf : str, optional
-        Optional reference annotation GTF (`-G`) providing known splice-junction priors.
+        Optional annotation (`-G`, GTF, plain or gzipped). It tells which transcripts there may be; which of them are
+        there, and which others, the reads must tell. Those of the annotation carry its names (`reference_id`).
     out_cell_matrix : str, optional
         Optional output TSV path for sparse per-cell isoform counts (`CB`, `transcript_id`, `gene_id`, `count`).
     backend : str
@@ -277,4 +283,10 @@ def assemble_reference(
     if rc != 0:
         raise RuntimeError(detail or f"weft_ref_assemble_c failed with status {rc}")
 
+    if hasattr(lib, "weft_ref_last_warning"):
+        raw_w = lib.weft_ref_last_warning()
+        if raw_w:
+            wmsg = raw_w.decode("utf-8", errors="replace").strip()
+            if wmsg:
+                warnings.warn(f"WEFT: {wmsg}", RuntimeWarning, stacklevel=2)
     return _parse_gtf_transcripts(out_gtf)

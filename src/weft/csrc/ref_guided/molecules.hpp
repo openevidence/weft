@@ -35,7 +35,7 @@ struct Owner {
 };
 
 struct Molecules {
-    static constexpr u8 UNTOLD = 255;
+    static constexpr u8 UNTOLD = 255, MOVED = 16;  // where an annotation put an intron this is added to its right bases
     static constexpr int SPLIT = 1 << 15;  // so many are kept together
     static constexpr int GAP = 2048;       // bases: where no molecule is seen for so long there is no exon
     // Aligned stretches between introns. A pair whose mates do not overlap has a gap of unknown content after its first
@@ -283,7 +283,7 @@ class Coded {  // molecules by position, each as the differences to the one befo
         if (M.several(i)) number(o, M.places[i]);
         if (M.gap(i)) number(o, M.cut[i]);
         for (int k = 0; k < n; ++k) {
-            if (k) number(o, (u64)(b[k].first - b[k - 1].second) << 4 | std::min<u8>(15, right[k - 1]));
+            if (k) number(o, (u64)(b[k].first - b[k - 1].second) << 5 | std::min<u8>(31, right[k - 1]));
             number(o, b[k].second - b[k].first);
         }
         if (!more) return;
@@ -322,8 +322,8 @@ class Coded {  // molecules by position, each as the differences to the one befo
         for (int k = 0, x = start; k < n; ++k) {
             if (k) {
                 const u64 y = number(p);
-                x += y >> 4;
-                right[k - 1] = (y & 15) < 15 ? y & 15 : Molecules::UNTOLD;
+                x += y >> 5;
+                right[k - 1] = (y & 31) < 31 ? y & 31 : Molecules::UNTOLD;
             }
             b[k].first = x, x += number(p), b[k].second = x;
         }

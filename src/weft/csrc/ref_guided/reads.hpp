@@ -2,6 +2,7 @@
 // names, and what they show is one molecule.
 #pragma once
 #include "bam.hpp"
+#include "mend.hpp"
 #include "molecules.hpp"
 
 namespace weft::rg {
@@ -174,6 +175,7 @@ class Reads {
     const Bam& B;
     const Genome& G;
     const vector<int>& number;  // of the chromosomes in the genome
+    const Mend mend;            // introns that the aligner put beside annotated ones
     Cells* const cells;         // if they are of interest
     const int D;                // differences below this many bases are wobble of the alignment, not structure
 
@@ -337,6 +339,7 @@ class Reads {
         a.whole = !(flag & 1) && aligned > SHORT;
         a.tail = S.tail.size();
         if (known && bases >= Tail::IN) tails(c, cigar, n, seq, bases, wrong, o, a, S);
+        if (known && !mend.empty() && S.block.size() > o + 1) annotated(c, cigar, n, seq, bases, start, o, a, S);
         a.first = o, a.n = S.block.size() - o;
         if (!a.n) return;
         ++C.used;
@@ -352,14 +355,112 @@ class Reads {
         if (cells) a.owner = S.owner.size(), S.owner.push_back(owner);
         S.read.push_back(a);
     }
+    // Introns that are annotated in place of those of the aligner, where the bases of the read fit these better
+    void annotated(int c, const u8* cigar, int n, const u8* seq, int bases, int start, size_t o, Read& a, Slice& S) const {
+        const size_t m = S.block.size() - o - 1;  // introns
+        const Block* b = S.block.data() + o;
+        auto off = [&](Block x) {
+            return a.strand < 2 ? mend.off(c, a.strand, x) : mend.off(c, 0, x) || mend.off(c, 1, x);
+        };
+        bool any = false;
+        for (size_t k = 0; k < m && !any; ++k) any = off({b[k].second, b[k + 1].first});
+        if (!any) return;
+        struct Gap {
+            int i = -1, x = 0, y = 0;  // operation of the alignment, and its places in the genome and in the read
+        };
+        vector<Gap> gap(m);
+        size_t k = 0;
+        for (int i = 0, x = start, y = 0; i < n && k < m; ++i) {
+            const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
+            if (z == 3) {
+                while (k < m && b[k].second < x) ++k;
+                if (k < m && b[k].second == x && b[k + 1].first == x + l) gap[k] = {i, x, y};
+            }
+            x += 0x18d >> z & 1 ? l : 0, y += 0x193 >> z & 1 ? l : 0;
+        }
+        // from an intron outwards: the last place where read and genome are aligned, up to so many bases off
+        auto outwards = [&](int i, int step, int x, int y) {
+            const i64 end = (i64)x + (i64)step * Mend::WIDE;
+            i64 cx = x, cy = y;
+            pair<int, int> at(x, y);
+            for (i += step; i >= 0 && i < n && (i64)step * (end - cx) > 0; i += step) {
+                const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
+                if (z == 3 || z == 4 || z == 5) break;
+                if (z == 0 || z == 7 || z == 8) {
+                    const i64 s = (i64)step * std::min<i64>(l, (i64)step * (end - cx));
+                    cx += s, cy += s;
+                    if (cx < 0 || cx > INT32_MAX || cy < 0 || cy > bases) break;
+                    at = {(int)cx, (int)cy};
+                } else {
+                    cx += z == 2 ? (i64)step * l : 0, cy += z == 1 ? (i64)step * l : 0;
+                }
+            }
+            return at;
+        };
+        static const u8 code[16] = {4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4};
+        struct Way {  // the introns on one strand, in the direction of transcription; right bases beside them; and what is gained
+            vector<Block> in;
+            vector<u8> right;
+            int gain = 0;
+        };
+        auto follow = [&](int s) {
+            Way w;
+            vector<Block> own, best;
+            vector<int> beside;
+            for (size_t done = 0; done < m;) {
+                size_t many = 1;
+                bool found = false;
+                for (size_t two = 0; two < 2 && done + two < m && !found; ++two) {  // or two with an exon of a few bases between them
+                    const size_t k = s ? m - 1 - done - two : done, e = k + two;
+                    if (gap[k].i < 0 || gap[e].i < 0) break;
+                    if (two && b[e].second - b[e].first > Mend::WIDE) break;
+                    const Block x(b[k].second, b[e + 1].first);
+                    if (!mend.off(c, s, x)) continue;
+                    const auto l = outwards(gap[k].i, -1, x.first, gap[k].y), r = outwards(gap[e].i, 1, x.second, gap[e].y);
+                    if (!w.in.empty() && (s ? w.in.back().first <= r.first : w.in.back().second >= l.first)) continue;
+                    if (l.first < 0 || r.first <= l.first || l.second < 0 || r.second > bases || l.second >= r.second ||
+                        r.second - l.second > Piece::MOST) continue;
+                    string piece;
+                    for (int y = l.second; y < r.second; ++y) piece += (char)code[bits(seq, y)];
+                    own.clear();
+                    for (size_t z = k; z <= e; ++z) own.push_back({b[z].second, b[z + 1].first});
+                    const int gain = mend.better(c, s, Piece(std::move(piece)), {l.first, r.first}, own, best, beside);
+                    if (!gain) continue;
+                    if (s) std::reverse(best.begin(), best.end()), std::reverse(beside.begin(), beside.end());
+                    w.in.insert(w.in.end(), best.begin(), best.end());
+                    for (int z : beside) w.right.push_back(z | Molecules::MOVED);
+                    w.gain += gain, many = 1 + two, found = true;
+                }
+                if (!found) {
+                    const size_t k = s ? m - 1 - done : done;
+                    w.in.push_back({b[k].second, b[k + 1].first}), w.right.push_back(S.right[o + k]);
+                }
+                done += many;
+            }
+            if (s) std::reverse(w.in.begin(), w.in.end()), std::reverse(w.right.begin(), w.right.end());
+            return w;
+        };
+        Way w[2];
+        for (int s : {0, 1})
+            if (a.strand > 1 || a.strand == s) w[s] = follow(s);
+        if (w[0].gain == w[1].gain) return;  // nothing is better, or it does not say on which strand
+        const int s = w[1].gain > w[0].gain;
+        a.strand = s;
+        const Block all(b[0].first, b[m].second);
+        S.block.resize(o), S.right.resize(o);
+        int from = all.first;
+        for (auto& x : w[s].in) S.block.push_back({from, x.first}), from = x.second;
+        S.block.push_back({from, all.second});
+        S.right.insert(S.right.end(), w[s].right.begin(), w[s].right.end()), S.right.push_back(UNTOLD);
+    }
     // The ends of a read where its bases may go on over an intron: those of whole molecules, and others if as many
     // bases would then be right that are not now
     void tails(int c, const u8* cigar, int n, const u8* seq, int bases, int wrong, size_t o, Read& a, Slice& S) const {
         auto clip = [&](int i) {
             return (op(cigar, i) & 15) == 4 ? (int)(op(cigar, i) >> 4) : 0;
         };  // unaligned bases at an end of the read
-        int begin = clip(0) + (n > 1 && !clip(0) ? clip(1) : 0),
-            end = clip(n - 1) + (n > 1 && !clip(n - 1) ? clip(n - 2) : 0);
+        int begin = clip(0) + (n > 1 && (op(cigar, 0) & 15) == 5 ? clip(1) : 0),
+            end = clip(n - 1) + (n > 1 && (op(cigar, n - 1) & 15) == 5 ? clip(n - 2) : 0);
         if (a.whole && S.block.size() > o + 1) {  // the end of a read is no exon if its bases do not show it
             size_t none[2] = {0, 0}, m = S.block.size() - o;
             for (int s : {0, 1}) {
@@ -399,9 +500,11 @@ class Reads {
                 int score = far;
                 if (score < Tail::ENOUGH) {
                     const Block& b = s ? S.block.back() : S.block[o];
-                    for (int k = 0; k < std::min(Tail::IN, b.second - b.first); ++k)
-                        score += 3 * (bits(seq, s ? bases - end - 1 - k : begin + k) !=
-                                      1 << G.base(c, s ? b.second - 1 - k : b.first + k));
+                    for (int k = 0; k < std::min(Tail::IN, b.second - b.first); ++k) {
+                        const int z = s ? bases - end - 1 - k : begin + k;
+                        if (z < 0 || z >= bases) break;
+                        score += 3 * (bits(seq, z) != 1 << G.base(c, s ? b.second - 1 - k : b.first + k));
+                    }
                 }
                 if (score < Tail::ENOUGH) continue;
             }
@@ -578,8 +681,8 @@ class Reads {
     int part(u64 name) const { return (name >> 8) % wait.size(); }
 
   public:
-    Reads(const Bam& B_, const Genome& G_, const vector<int>& number_, Cells* cells_, int D_, int th)
-        : B(B_), G(G_), number(number_), cells(cells_), D(D_), wait(th) {}
+    Reads(const Bam& B_, const Genome& G_, const Guide& guide, const vector<int>& number_, Cells* cells_, int D_, int th)
+        : B(B_), G(G_), number(number_), mend(G_, guide), cells(cells_), D(D_), wait(th) {}
     // The molecules of a file, by chromosome
     vector<vector<Coded>> all(Bam& file, Count& total) {
         const int th = wait.size();

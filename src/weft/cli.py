@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--out-fasta", help="Optional transcript FASTA output in reference-guided mode (requires --ref)")
     a.add_argument("--stranded", choices=["auto", "unstranded", "forward", "reverse"], default="auto")
     a.add_argument("--umi", action="store_true", help="Enable native UMI consensus-union deduplication (UB/RX tags)")
-    a.add_argument("-G", "--guide-gtf", default=None, help="Optional reference annotation GTF for splice-junction priors")
+    a.add_argument("-G", "--guide-gtf", default=None, help="Annotation (GTF): its transcripts are looked for in the reads, and others are reported beside them")
     a.add_argument("--cell-matrix", default=None, help="Optional sparse TSV output path for per-cell isoform counts")
     a.add_argument("-t", "--threads", type=int, default=0, help="Worker threads (0 = auto)")
     a.add_argument("--annotate-db", help="Optional protein FASTA database for zero-reference PARALLAX annotation")
@@ -75,7 +75,20 @@ def main(argv=None) -> int:
                 print(f"[WEFT] Error: {exc}", file=sys.stderr)
                 return 2
             dt = time.perf_counter() - t0
-            print(f"[WEFT] Ref-guided assembly complete: {len(txs)} transcripts -> {args.output} ({dt:.2f}s)")
+            known = sum(bool(t.reference_id) for t in txs)
+            of = f", {known} of them annotated" if args.guide_gtf else ""
+            print(f"[WEFT] Ref-guided assembly complete: {len(txs)} transcripts{of} -> {args.output} ({dt:.2f}s)")
+            if args.guide_gtf and txs and not known:
+                print("[WEFT] Warning: none of the annotated transcripts were found. Are its chromosomes named as in the BAM file?", file=sys.stderr)
+            if not txs:
+                from .core import _load_c_lib
+                lib = _load_c_lib()
+                if hasattr(lib, "weft_ref_last_warning"):
+                    raw_w = lib.weft_ref_last_warning()
+                    if raw_w:
+                        wmsg = raw_w.decode("utf-8", errors="replace").strip()
+                        if wmsg:
+                            print(f"[WEFT] Warning: {wmsg}", file=sys.stderr)
             fa_for_ann = args.out_fasta
         elif args.r1:
             for fp in args.r1:

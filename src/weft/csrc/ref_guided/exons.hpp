@@ -18,6 +18,7 @@ struct Intron {
     float nl = 0, nr = 0;  // molecules in all introns that share its left site, its right site
     int kl = 0, kr = 0;    // how many introns these are
     float real = 1;        // probability that it is real
+    float blind = 1;       // the same if no annotation were given
     bool own = false;      // see Trust
 };
 
@@ -108,6 +109,7 @@ class Exons {
     const Sample& S;
     const int strand;
     const View view;
+    static constexpr float NONE = 99;  // log odds without a doubt: no other molecule comes by
     // A place inside a stretch where whole molecules begin (0) or end (1), while others pass
     struct Site {
         float odds = -99;  // log odds that transcripts begin, or end, there
@@ -116,6 +118,7 @@ class Exons {
         float all = 0, pass = 0;  // all that begin, or end, in the stretch or pass through it; and those that pass
         int at2 = 0;              // the place where most of the others do that begin, or end, in the stretch
         float n2 = 0;
+        float none = NONE;        // log odds that transcripts do so where the annotation says it, if no molecule does
     };
     struct Count {  // what the sample shows about such a place
         int side, chrom, strand, at;
@@ -123,8 +126,17 @@ class Exons {
         bool first;                      // no other place in the stretch has more
         double times;                    // the whole sample has so many times the molecules
         bool own;                        // the gene is one of its own kind, see Trust
+        bool known = false;              // the annotation says that transcripts do so there; then
+        double near = 0, bases = 0;      // the molecules that do so beside it, on so many bases
+    };
+    struct Known {  // such a place
+        int at, stretch;
+        float n, near, bases;  // molecules that begin, or end, there, and beside it on so many bases of the stretch
+        float odds;            // log odds that transcripts do so in this sample
+        bool operator<(const Known& o) const { return at < o.at; }
     };
     static constexpr int WIDE = 21;  // bases: the ends of the molecules of one transcript lie so close together
+    static constexpr int BESIDE = 5 * WIDE;  // on both sides of a place: molecules that begin or end here do so by chance
     static constexpr int START = -1, STOP = INT32_MAX;  // stand in a path before a start and after an end
     vector<Intron> J;                                   // sorted by left and right end
     vector<Node> N;                                     // the stretches
@@ -132,6 +144,7 @@ class Exons {
     vector<array<float, 2>>
         inside;                   // molecules within one stretch, fragments and whole ones; only for the whole sample
     vector<array<Site, 2>> site;  // of every stretch, if there are whole molecules
+    vector<Known> known[2];       // by position
     vector<array<float, 2>>
         breaks;  // chance that one that reaches the stretch begins, or ends, there because it is broken
     float breaks_at[2] = {1, 1};  // and at a given place
@@ -297,6 +310,14 @@ class Exons {
                     c.push_back(c.back());
                     c.back().at = x.at2, c.back().most = x.n2, c.back().first = false;
                 }
+        for (int s : {0, 1})
+            for (auto& k : known[s])
+                if (site[k.stretch][s].pass > 0) c.push_back(count(k, s));
+        return c;
+    }
+    Count count(const Known& k, int s) const {
+        Count c = count(k.stretch, s, site[k.stretch][s]);
+        c.at = k.at, c.most = k.n, c.first = false, c.known = true, c.near = k.near, c.bases = k.bases;
         return c;
     }
     Count count(size_t u, int s, const Site& x) const {
@@ -310,10 +331,20 @@ class Exons {
     void finish(const E& law) {
         for (int s : {0, 1}) breaks_at[s] = law.breaks(s, WIDE);
         for (auto& n : N) breaks.push_back({(float)law.breaks(0, n.hi - n.lo), (float)law.breaks(1, n.hi - n.lo)});
+        for (int s : {0, 1})
+            for (auto& k : known[s]) k.odds = site[k.stretch][s].pass > 0 ? law.odds(count(k, s), S) : NONE;
+        auto odds = [&](size_t u, int s, const Site& x) {  // what is said of a place that the annotation knows holds for it
+            double o = x.pass > 0 && x.n > 0 ? law.odds(count(u, s, x), S) : -99;
+            for (auto k = std::lower_bound(known[s].begin(), known[s].end(), Known{x.at - WIDE / 2, 0, 0, 0, 0, 0});
+                 o > -99 && k != known[s].end() && k->at <= x.at + WIDE / 2; ++k)
+                if (k->stretch == (int)u) o = std::max(o, (double)k->odds);
+            return (float)o;
+        };
         for (size_t u = 0; u < site.size(); ++u)
             for (int s : {0, 1}) {
                 auto& x = site[u][s];
-                x.odds = x.pass > 0 && x.n > 0 ? law.odds(count(u, s, x), S) : -99;
+                x.odds = odds(u, s, x);
+                if (!S.guide.empty() && x.pass > 0) x.none = law.odds(count({0, (int)u, 0, 0, 0, 0}, s), S);
             }
         // Several transcripts can begin, or end, in one stretch, each at a place of its own: the next place is where most
         // of the molecules do that do so at none before it
@@ -340,7 +371,7 @@ class Exons {
                     if (k == to) break;
                     to = k, x.n = 0;
                     densest(w, i, to, x);
-                    x.odds = x.n > 0 ? law.odds(count(u, s, x), S) : -99;
+                    x.odds = odds(u, s, x);
                     if (x.odds > -SURE) site[u][s].n += x.n;
                 }
             }
@@ -357,6 +388,17 @@ class Exons {
         read = Paths(), ends.clear();
         P = tally.sorted();
         tally = Tally();
+    }
+    // Do transcripts begin (0), or end (1), in stretch u, at the place that the annotation tells or where most molecules
+    // do? Log odds, and how many molecules show it
+    pair<float, float> known_at(int s, int at, int u) const {
+        if (site.empty()) return {NONE, 0};
+        const auto& x = site[u][s];
+        auto k = std::lower_bound(known[s].begin(), known[s].end(), Known{at, 0, 0, 0, 0, 0});
+        while (k != known[s].end() && k->at == at && k->stretch != u) ++k;
+        const bool there = k != known[s].end() && k->at == at;
+        return std::max(there ? pair<float, float>(k->odds, k->n) : pair<float, float>(x.none, 0),
+                        pair<float, float>(x.odds, x.n));
     }
     int intron(int l, int r) const {
         auto it = std::lower_bound(J.begin(), J.end(), Block(l, r),
@@ -398,6 +440,15 @@ class Exons {
             x.at = w[k].at;
         }
     }
+    // the molecules of a stretch that begin, or end, at a place that the annotation knows, and beside it
+    Known count_at(const vector<End>& w, int at, int u) const {
+        Known k{at, u, 0, 0, 0, 0};
+        const int from = std::max(N[u].lo, at - WIDE / 2 - BESIDE), to = std::min(N[u].hi, at + WIDE / 2 + BESIDE);
+        for (auto z = std::lower_bound(w.begin(), w.end(), End{u, from, -1, 0}); z != w.end() && z->stretch == u && z->at <= to; ++z)
+            (std::abs(z->at - at) <= WIDE / 2 ? k.n : k.near) += z->n;
+        k.bases = std::max(0, at - WIDE / 2 - from) + std::max(0, to - at - WIDE / 2);
+        return k;
+    }
     // where most of the molecules begin that begin in a stretch, and where most end
     void sites() {
         if (!read.size()) return;
@@ -424,6 +475,20 @@ class Exons {
                 Site y;
                 densest(rest, 0, rest.size(), y);
                 x.at2 = y.at, x.n2 = y.n;
+            }
+            if (S.guide.empty()) continue;
+            const auto& edge = S.guide.on(G.chrom, strand).edge[s];
+            for (auto e = std::lower_bound(edge.begin(), edge.end(), pair<int, int>(N[0].lo, INT32_MIN));
+                 e != edge.end() && e->first <= N.back().hi; ++e) {
+                const int at = e->first;
+                if (!known[s].empty() && known[s].back().at == at) continue;
+                // In the stretch where it lies; and in one that opens, or closes, a few bases from there: the molecules
+                // that go on over its splice site leave no others with these bases
+                int u = node(at - s);
+                if (u >= 0) known[s].push_back(count_at(w, at, u));
+                for (u = s ? node_before(at) : node_before(at) + 1;
+                     u >= 0 && u < (int)N.size() && (s ? at - N[u].hi : N[u].lo - at) <= WIDE / 2; u += s ? -1 : 1)
+                    if (s ? N[u].hi < at : N[u].lo > at) known[s].push_back(count_at(w, at, u));
             }
         }
     }
@@ -496,8 +561,11 @@ class Exons {
     int next_cut(int x) const {
         return beyond(cuts, x, near_cut, [](int c) { return c; });
     }
+    int node_before(int x) const {  // the last one that does not open beyond x
+        return beyond(N, x, near_node, [](const Node& n) { return n.lo; }) - 1;
+    }
     int node(int x) const {
-        const int k = beyond(N, x, near_node, [](const Node& n) { return n.lo; }) - 1;
+        const int k = node_before(x);
         return k >= 0 && x < N[k].hi ? k : -1;
     }
     void introns() {
@@ -544,8 +612,8 @@ class Exons {
             const auto& t = G.trust[strand];
             const Trust k = strand ? Trust{-q.right, -q.left, 0, 0} : Trust{q.left, q.right, 0, 0};
             const auto it = std::lower_bound(t.begin(), t.end(), k);
-            if (it != t.end() && it->left == k.left && it->right == k.right) q.real = it->real, q.own = it->own;
-            if (!q.placed) q.real /= 2;
+            if (it != t.end() && it->left == k.left && it->right == k.right) q.real = it->real, q.blind = it->blind, q.own = it->own;
+            if (!q.placed) q.real /= 2, q.blind /= 2;
         }
         const int n = J.size();
         right.resize(n);
@@ -579,7 +647,7 @@ class Exons {
     // Where genes without introns lie in the same covered sequence, the exons beside them end, or begin, before them
     void apart() {
         for (auto& g : G.alone) {
-            if (g.p < 0.5 || g.track == !strand) continue;
+            if (g.p < 0.5 || g.track == !strand || g.track == 3) continue;
             const int lo = strand ? -g.hi : g.lo, hi = strand ? -g.lo : g.hi;
             const int before = strand ? -g.after : g.before, after = strand ? -g.before : g.after;
             for (size_t i = std::upper_bound(N.begin(), N.end(), lo, [](int x, const Node& n) { return x < n.hi; }) -

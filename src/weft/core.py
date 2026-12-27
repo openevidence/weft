@@ -267,6 +267,9 @@ def _load_c_lib():
                 if hasattr(lib, "weft_ref_last_error"):
                     lib.weft_ref_last_error.argtypes = []
                     lib.weft_ref_last_error.restype = ctypes.c_char_p
+                if hasattr(lib, "weft_ref_last_warning"):
+                    lib.weft_ref_last_warning.argtypes = []
+                    lib.weft_ref_last_warning.restype = ctypes.c_char_p
                 _C_LIB = lib
                 break
             except OSError:
