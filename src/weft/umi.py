@@ -210,15 +210,19 @@ def umi_consensus_union(
 def deduplicate_bulk_jackpots(meus: List[MEU]) -> List[MEU]:
     """Smooth, strictly monotone concave shrinkage for single-coordinate PCR duplicate spikes.
 
-    For every coordinate-tagged MEU with per-coordinate count c, computes the locus median
-    coordinate multiplicity m_med and applies the strictly monotone concave map:
+    Partitions coordinate-tagged MEUs into full-span source-to-sink paths and internal
+    coordinate fragments. Full-span full-length paths are preserved strictly unshrunk so
+    biological full-length reads sharing locus endpoints (even alongside fragmented reads or
+    1-bp TSS/TES wobble) are never mistaken for PCR jackpots. For internal fragments with
+    per-coordinate count c, computes the internal median multiplicity m_med and applies the
+    strictly monotone concave map:
         w_eff(c) = c                      if c <= tau
         w_eff(c) = tau + ln(1 + c - tau)  if c > tau,   where tau = max(5 * m_med, 10.0).
 
     Properties:
     - Strictly monotone increasing for all c > 0 (zero non-monotone cliffs).
-    - Preserves identical-endpoint full-length reads verbatim (since m_med == c => c <= 5 * m_med).
-    - Smoothly attenuates extreme single-coordinate PCR jackpot clones on deep loci.
+    - Preserves full-span full-length isoforms verbatim unconditionally.
+    - Smoothly attenuates extreme single-coordinate PCR jackpot clones on internal fragments.
     """
     if not meus:
         return []

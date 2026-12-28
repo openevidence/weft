@@ -75,7 +75,46 @@ static inline vector<Domain> domains(const string& s) {
 }
 
 static inline u64 edge_key(u32 x, u32 y) { return ((u64)x<<32)|y; }
-struct Boundaries { vector<int> cuts; };
+
+// The end of one RNA and start of the next can overlap. Keep the most
+// whole visits, then the fewest common words, preferring centered ends
+// and resolving any exact tie in the stored orientation. In word-start
+// coordinates, the two pieces can both spell [lo,hi) around the selected seam.
+struct Terminus {
+    int at,lo,hi;
+    vector<pair<int,int>> visits;
+    bool operator<(const Terminus& o)const{return at<o.at;}
+    bool operator==(const Terminus& o)const{return at==o.at;}
+    void fit(){
+        // For a proposed first shared word x, every visit [s,e) with s<x
+        // requires the left end to reach at least e. A visit crossing both
+        // outside limits is unsatisfiable at every possible placement.
+        auto cost=[&](int x,int y){return std::make_tuple(y-x,std::abs(2LL*at-x-y),x);};
+        auto score=cost(lo,hi);
+        int L=lo,R=hi,y=at;
+        auto see=[&](int x){
+            const auto z=cost(x,y);
+            if(z<score){score=z;L=x;R=y;}
+        };
+        std::sort(visits.begin(),visits.end());
+        for(auto [s,e]:visits){
+            if(s<lo && e>hi)continue;
+            if(s>=lo)see(s);
+            y=std::max(y,e);
+            if(y>hi)break;
+        }
+        if(y<=hi)see(at);
+        lo=L;hi=R;
+        vector<pair<int,int>>().swap(visits);
+    }
+    int boundary(int a,int b)const{
+        // Give the complete visit to a single compatible origin whenever
+        // possible. Wholly common visits use the nearer stored side.
+        if(a<lo)return b<=hi?hi:at;
+        return b<=hi&&(int64_t)a+b<=2LL*at?hi:lo;
+    }
+};
+struct Boundaries { vector<Terminus> cuts; };
 struct Partition {
     vector<Boundaries> parts;
     std::unordered_map<u64,bool> blocked;
@@ -93,6 +132,35 @@ struct Partition {
             first[i+1]=(u32)(i+1+cuts);
         }
     }
+    void share(const Graph& g,Fragments& source){
+        auto take=[&](const Frag& f){
+            for(size_t i=0;i<f.p.size();++i){
+                const u32 u=f.p[i];auto& v=parts[u>>1].cuts;
+                if(v.empty())continue;
+                const int n=g.nk(u);
+                int a=i?0:f.s,b=i+1==f.p.size()?f.e+1:n;
+                if(a>=b)continue;
+                if(u&1u){int p=n-b;b=n-a;a=p;}
+                auto it=std::upper_bound(v.begin(),v.end(),a,[](int x,const Terminus& t){return x<t.at;});
+                while(it!=v.end() && it->at<b){it->visits.emplace_back(a,b);++it;}
+            }
+        };
+        if(!cuts)return;
+        source.scan([&](const auto& a,const auto& b,const auto& state){
+            for(size_t i=0;i<state.size();++i){if(state[i])take(a[i]);if(state[i]==4)take(b[i]);}
+        });
+        for(auto& p:parts){
+            auto& v=p.cuts;
+            for(size_t j=1;j<v.size();++j){
+                auto& q=v[j-1];auto& w=v[j];
+                // Adjacent shared regions must leave a private word
+                // between them; split their opportunities at the midpoint.
+                const int m=q.at+(w.at-q.at)/2;
+                q.hi=std::min(q.hi,m);w.lo=std::max(w.lo,m+1);
+            }
+            for(auto& t:v)t.fit();
+        }
+    }
     u32 entry(u32 o) const {
         const u32 i = o >> 1;
         return (o & 1u) ? (first[i+1]-1) * 2 + 1 : first[i]*2;
@@ -101,7 +169,9 @@ struct Partition {
     Graph split(const Graph& g) const {
         Graph h;
         h.stranded = g.stranded;
-        h.S.reserve(first.back(), g.S.off.back() + cuts * (K-1));
+        u64 bases=g.S.off.back()+cuts*(K-1);
+        for(const auto& p:parts)for(const auto& t:p.cuts)bases+=t.hi-t.lo;
+        h.S.reserve(first.back(),bases);
         h.cov.reserve(first.back());
         h.dead.assign(first.back(), 0);
         h.nx.resize(2*first.back());
@@ -110,10 +180,10 @@ struct Partition {
             const string s = g.seq(2*i);
             int a = 0;
             for (size_t k = 0; k <= p.cuts.size(); ++k) {
-                int b = k == p.cuts.size() ? g.nk(2*i) : p.cuts[k];
+                int b = k == p.cuts.size() ? g.nk(2*i) : p.cuts[k].hi;
                 h.S.push_back(s.substr((size_t)a, (size_t)(b-a+K-1)));
                 h.cov.push_back(g.cov[i]);
-                a = b;
+                if(k<p.cuts.size())a=p.cuts[k].lo;
             }
         }
         for (u32 x = 0; x < g.nx.size(); ++x) for (u32 y : g.nx[x]) {
@@ -146,15 +216,22 @@ struct Partition {
             int at = j ? 0 : f.s;
             const int end = j+1 < f.p.size() ? n : f.e+1;
             const int pos = rev ? n-1-at : at;
-            size_t k = (size_t)(std::upper_bound(boundaries.begin(), boundaries.end(), pos) - boundaries.begin());
+            const int a=rev?n-end:at,b=rev?n-at:end;
+            auto seam=[&](size_t idx){return boundaries[idx].boundary(a,b);};
+            size_t k=(size_t)(std::upper_bound(boundaries.begin(),boundaries.end(),pos,
+                [&](int x,const Terminus& y){return x<y.boundary(a,b);})-boundaries.begin());
             while (true) {
                 const u32 v = ((first[u]+(u32)k) << 1) | rev;
-                const int start = rev ? (k == boundaries.size() ? 0 : n-boundaries[k])
-                                      : (k == 0 ? 0 : boundaries[k-1]);
+                const int start=rev?(k==boundaries.size()?0:n-boundaries[k].hi)
+                                   :(k==0?0:boundaries[k-1].lo);
+                const int last=rev?(k==0?n:n-seam(k-1))
+                                  :(k==boundaries.size()?n:seam(k));
                 if (cur.p.empty()) cur.s = at-start;
                 cur.p.push_back(v);
-                cur.e = std::min(end-start,h.nk(v))-1;
-                at = start+h.nk(v);
+                cur.e=std::min(end,last)-start-1;
+                if(last<=at || start>at || cur.e>=h.nk(v))
+                    throw std::logic_error("invalid RNA visit projection");
+                at=last;
                 if (at >= end) break;
                 cur.ue = -1;
                 out.push_back(std::move(cur));
@@ -339,6 +416,49 @@ struct Scan {
     }
 };
 
+// Place the observed contact count independently on each side in a
+// common pool of h slots. The chance of zero common slots is the ratio
+// C(h-y,x)/C(h,x). The returned product may stop early only once no
+// further factor or coding evidence could give a positive break score.
+static inline long double disjoint(u64 x,u64 y,u64 h){
+    if(x>h || y>h)throw std::logic_error("unavailable marginal");
+    if(!h || x>h-y)return 0;
+    if(y<x)std::swap(x,y);
+    long double p=1;
+    for(u64 i=0;i<x;++i){
+        p*=static_cast<long double>(h-y-i)/(h-i);
+        if(p<=1-p)break;
+    }
+    return p;
+}
+
+
+// The observed end counts l and r can share at most c units of flow.
+// The minimal union thus has l+r-c slots. Each terminal population is
+// a possible source of extra slots; averaging over directions avoids
+// counting unrelated competing parents as a single shared population.
+// For h slots, C(h-r,l)/C(h,l) assignments do not intersect. Compare
+// the mean of the two masses with its complement; preserve a tie.
+static inline bool separated(u64 l,u64 r,u64 c,u64 A,u64 B){
+    // Both directions must use the same rational scale. Normalize only
+    // by binary powers, then compare sums on a common denominator.
+    struct Odds { long double yes=1,all=1; };
+    const u64 u=l+r-c;
+    if(r<l)std::swap(l,r);
+    const auto mass=[&](u64 h){
+        if(l>h-r)return Odds{0,1};
+        Odds t;
+        for(u64 i=0;i<l;++i){
+            int power=0;
+            t.all=std::frexp(t.all*(h-i),&power);
+            t.yes=std::ldexp(t.yes*(h-r-i),-power);
+        }
+        return t;
+    };
+    const auto x=mass(u+A),y=mass(u+B);
+    return x.yes*y.all+y.yes*x.all>x.all*y.all;
+}
+
 // A rare contact that merges distinct areas of support is different from
 // an alternative spelling that is already internal to one such area.
 struct Filtration {
@@ -395,7 +515,19 @@ struct Filtration {
             size_t best=0;
             for (size_t j=1;j<arm.size();++j) if (central(j)<central(best)) best=j;
             const auto& a=arm[best];
-            candidates.push_back({e.u,y,a.u,a.v,a.current});
+            // A resolved neighbor is already part of the parent above
+            // this level. The candidate corridor is not its own competitor.
+            auto competitors=[&](u32 x,u32 exclude){
+                u64 h=0;
+                for(size_t j=0;j<g.nx[x].size();++j){
+                    const u64 w=flow.weight[x][j];
+                    if(g.nx[x][j]!=exclude && w>a.current) h+=w;
+                }
+                return h;
+            };
+            const auto l=e.current,r=arm.back().current;
+            const auto A=competitors(e.u,e.v),B=competitors(y^1u,arm.back().u^1u);
+            if(separated(l,r,a.current,A,B))candidates.push_back({e.u,y,a.u,a.v,a.current});
         }
         if (candidates.empty()) return;
         std::sort(arcs.begin(),arcs.end(),[](const Edge& a,const Edge& b){return a.current>b.current;});
@@ -420,94 +552,15 @@ struct Route {
     vector<int> origin;
     vector<int64_t> depth;
     vector<Domain> domains;
-
-    void separate(const Graph& g,const Current& flow,Partition& map) {
-        std::partial_sum(depth.begin(),depth.end(),depth.begin());
-        for (size_t d=1;d<domains.size();++d) {
-            const int left=domains[d-1].b, right=domains[d].a;
-            // A cut after k-mer start i-1 spells through i+K-2 on the left;
-            // for an edge its successor begins at i+hop on the right.
-            const int lo=std::max(1,left-(K-1));
-            const int hi=std::min((int)depth.size()-2,right);
-            if (lo>hi) continue;
-            size_t j=(size_t)(std::lower_bound(origin.begin(),origin.end(),lo)-origin.begin());
-            if (j) --j;
-            std::tuple<u64,int64_t,int> best{UINT64_MAX,INT64_MAX,INT_MAX};
-            size_t pos=0;
-            for (;j<path.size() && origin[j]<hi;++j) {
-                u32 u=path[j];int end=origin[j]+g.nk(u);
-                for (int i=std::max(lo,origin[j]+1);i<=std::min(end,hi);++i) {
-                    int skip=0;
-                    u64 count=(u64)depth[i];
-                    if (i==end) {
-                        if (j+1==path.size()) continue;
-                        skip=origin[j+1]-i;
-                        if (i+skip>right) continue;
-                        count=flow.weight[u][Current::slot(g,u,path[j+1])];
-                    }
-                    int64_t dist=std::abs(2LL*i+skip+K-1-left-right);
-                    auto key=std::make_tuple(count,dist,i);
-                    if (key<best) {best=key;pos=j;}
-                }
-            }
-            if (std::get<0>(best)==UINT64_MAX) continue;
-            u32 u=path[pos];int k=std::get<2>(best)-origin[pos];
-            if (k==g.nk(u)) {
-                u32 v=path[pos+1];
-                map.blocked[edge_key(u,v)]=map.blocked[edge_key(v^1u,u^1u)]=true;
-            } else map.parts[u>>1].cuts.push_back((u&1u)?g.nk(u)-k:k);
-        }
-    }
 };
 
-// Infer a marker-free continuation only if the two observed peaks have
-// separated current. Learn its predictive value from other physical trails.
+// A change of reading frame does not imply a break in observed molecules.
 struct Saddles {
     struct Bond {
         int i,skip;
         size_t j;
         u64 current;
         int64_t center() const {return 2LL*i+K-1+skip;}
-    };
-    struct Visit {
-        Bond bond;
-        double evidence;
-        bool interior;
-        size_t rank=0;
-    };
-    struct Best {
-        size_t idx=SIZE_MAX;
-        double score=0;
-        void add(size_t i,double a){
-            if (a>score || (a==score && a>0 && i<idx)) {idx=i;score=a;}
-        }
-    };
-    // Prefix-sum maximization, with tied observations pooled. A leaf can
-    // enter a chosen prefix only as a complete score class.
-    struct Rule {
-        struct Summary {
-            int64_t net=0,best=0;
-            size_t end=0;
-        };
-        size_t base=1;
-        vector<Summary> tree;
-        explicit Rule(size_t size){
-            while(base<size) base*=2;
-            tree.resize(base*2);
-        }
-        void add(const vector<Visit>& v,int sign){
-            for(const auto& e:v){
-                size_t i=base+e.rank;
-                auto& s=tree[i];s.net+=e.interior?sign:-sign;
-                s.best=std::max<int64_t>(0,s.net);s.end=s.net>0?e.rank+1:0;
-                for(i/=2;i>0;i/=2){
-                    const auto& a=tree[2*i];const auto& b=tree[2*i+1];
-                    const auto both=a.net+b.best;
-                    tree[i]={a.net+b.net,std::max(a.best,both),both>a.best?b.end:a.end};
-                }
-            }
-        }
-        size_t end() const {return tree[1].end;}
     };
     static vector<Bond> sample(const Graph& g,const Current& f,const Route& t){
         vector<Bond> out;
@@ -529,8 +582,8 @@ struct Saddles {
     // reachable on either side without passing through a weaker contact.
     // Increasing stack levels give both peaks in two linear scans.
     struct Basin { u64 level,peak; };
-    static vector<double> salience(const vector<Bond>& sites){
-        vector<double> signal(sites.size());
+    static vector<array<u64,2>> peaks(const vector<Bond>& sites){
+        vector<array<u64,2>> signal(sites.size());
         vector<Basin> stack;
         for(bool reverse:{false,true}){
             stack.clear();
@@ -542,61 +595,57 @@ struct Saddles {
                     region.peak=std::max(region.peak,stack.back().peak);
                     stack.pop_back();
                 }
-                const double part=region.peak?(double)(region.peak-c)/(double)region.peak:0;
-                signal[j]=reverse?std::min(signal[j],part):part;
+                signal[j][reverse]=region.peak;
                 stack.push_back(region);
             }
         }
         return signal;
     }
-    static vector<Visit> features(const vector<Bond>& sites,const vector<Domain>& d){
-        vector<Visit> out;
-        if (d.empty())return out;
-        auto x=salience(sites);
+    static void separate(const Graph& g,const Current& f,const Route& t,Partition& map,
+                         size_t other,size_t borders) {
+        const auto sites=sample(g,f,t);
+        auto h=peaks(sites);
+        const auto& d=t.domains;
+        // Leave this trail out of the adjacent/exterior opportunity odds.
+        // Use Jeffreys predictive counts. An unobserved neighbor supplies
+        // no log evidence, not a separate rule for a transcript end.
+        auto marked=[&](long double code){
+            return (other+0.5L)/(other+0.5L+(borders+0.5L)*std::exp(-code));
+        };
         size_t i=0;
         for(size_t k=0;k<=d.size();++k){
             const int a=k?d[k-1].b:0;
             const int b=k<d.size()?d[k].a:INT_MAX;
-            Best best;
+            const long double paired=marked(k?d[k-1].evidence:0)*marked(k<d.size()?d[k].evidence:0);
+            size_t best=SIZE_MAX;
+            long double mark=0;
             for(;i<sites.size() && sites[i].center()<=2LL*b;++i){
                 const auto& q=sites[i];
                 if(q.center()<2LL*a || q.i+K-1<a || q.i+q.skip>b)continue;
-                best.add(k==d.size()?sites.size()-1-i:i,x[i]);
+                const auto empty=disjoint(q.current,q.current,std::min(h[i][0],h[i][1]));
+                // A break requires both a plausible pair of coding
+                // messages and evidence that support need not overlap.
+                // Treat the two as independent for this allocation score;
+                // incorrect severing and incorrect joining have equal loss.
+                const long double p=paired*empty;
+                const long double e=p-(1-p);
+                if(e>mark || (best!=SIZE_MAX && e==mark && k==d.size())){mark=e;best=i;}
             }
-            if (best.idx==SIZE_MAX)continue;
-            const auto j=k==d.size()?sites.size()-1-best.idx:best.idx;
-            out.push_back({sites[j],best.score,k!=0 && k!=d.size()});
-        }
-        return out;
-    }
-    static void decide(vector<vector<Visit>>& population,const vector<Route>& routes,
-                       const Graph& g,Partition& map){
-        vector<double> keys;
-        for(const auto& v:population)for(const auto& e:v)keys.push_back(-e.evidence);
-        std::sort(keys.begin(),keys.end());
-        keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
-        // A marker-to-marker opportunity is positive. Each unpaired
-        // exterior is negative in training; this deliberately assumes
-        // that unobserved neighboring coding markers are uncommon.
-        // Choose the prefix maximizing correct calls on other trails.
-        Rule rule(keys.size());
-        for(auto& v:population){
-            for(auto& e:v)e.rank=(size_t)(std::lower_bound(keys.begin(),keys.end(),-e.evidence)-keys.begin());
-            rule.add(v,1);
-        }
-        for(size_t j=0;j<population.size();++j){
-            const auto& v=population[j];const auto& t=routes[j];
-            rule.add(v,-1);
-            for(const auto& q:v){
-                if (q.interior || q.rank>=rule.end())continue;
-                const auto& b=q.bond;
-                const u32 u=t.path[b.j];const int k=b.i-t.origin[b.j];
-                if(k==g.nk(u)){
-                    const u32 a=t.path[b.j+1];
-                    map.blocked[edge_key(u,a)]=map.blocked[edge_key(a^1u,u^1u)]=true;
-                }else map.parts[u>>1].cuts.push_back((u&1u)?g.nk(u)-k:k);
+            if(best==SIZE_MAX)continue;
+            const auto& cut=sites[best];
+            const u32 u=t.path[cut.j];const int j=cut.i-t.origin[cut.j];
+            if(j==g.nk(u)){
+                const u32 x=t.path[cut.j+1];
+                map.blocked[edge_key(u,x)]=map.blocked[edge_key(x^1u,u^1u)]=true;
+            }else{
+                const int n=g.nk(u);
+                const int lo=(int)std::max<int64_t>(1,(int64_t)a-t.origin[cut.j]-(K-1));
+                const int hi=std::min(n-1,b-t.origin[cut.j]);
+                if(lo>j || hi<j)throw std::logic_error("unavailable contact");
+                auto& dest=map.parts[u>>1].cuts;
+                if(u&1u)dest.push_back({n-j,n-hi,n-lo,{}});
+                else dest.push_back({j,lo,hi,{}});
             }
-            rule.add(v,1);
         }
     }
 };
@@ -695,13 +744,14 @@ static inline void partition(const Graph& g,Fragments& joined,const Current& flo
         }
     });
     map.parts.resize(g.n());
-    vector<vector<Saddles::Visit>> population;
+    size_t total=0;
+    for(const auto& t:candidates)total+=t.domains.size()-1;
     for(auto& t:candidates){
-        t.separate(g,flow,map);
-        population.push_back(Saddles::features(Saddles::sample(g,flow,t),t.domains));
+        std::partial_sum(t.depth.begin(),t.depth.end(),t.depth.begin());
+        Saddles::separate(g,flow,t,map,total-(t.domains.size()-1),2*(candidates.size()-1));
     }
-    Saddles::decide(population,candidates,g,map);
     map.index(g);
+    map.share(g,joined);
 }
 
 static inline void build(Graph& g, Fragments& fragments, PathBook& book, Cfg& cf, double mean) {

@@ -1,3 +1,12 @@
+## v0.15.1 (2026-12-28)
+
+### Fixed
+- **RNA continuity across internal coding transitions in *de novo* paired-end assembly (`weft_pe_base.hpp`, `weft_pe_flow.hpp`):** Replaces unconditioned reading-frame boundary cuts with an exact hypergeometric physical-support disjointness test (`disjoint()` / `separated()`), preserves overlapping 3'/5' ends around adjacent-gene seams (`Terminus` / `Partition::share()`), and calibrates mate-overlap merging via grouped Jeffreys EM (`Disagreements` / `LibraryCode`). Lifts real *S. pombe* 1-to-1 F1 40.24 → 42.28 (+5.21 pp over rnaSPAdes 37.07), precision 36.9% → 41.0%, and single-contig ≥90% recovery 3,155 → 3,509; improves all three real human 2M-pair libraries in F1 and precision (SEQC2 UHR 2.35 → 2.39, HepG2 1.84 → 1.85, WTC11 1.01 → 1.02); and lifts simulated human GENCODE chr19–22 single-contig ≥90% recovery 70.0% → 76.5% and F1 49.33 → 54.65 (beating both v0.14.1 and v0.15.0 on every metric).
+- **Bimodal long-read *de novo* rescue at the birthday seed-length floor (`weft_lr_layout.hpp`):** Generalizes the residual unclustered-read pass condition to strict lexicographic seed-sensitivity increase `(k2, w2) < (prev_k, prev_w)`, rescuing 4/60 → 60/60 (100%) noisy 7%-error transcripts mixed with 1%-error clean reads (0 contigs on 10K random LR nulls) while keeping uniform WTC11 ONT dRNA and PacBio Iso-Seq 100% byte-identical to v0.15.0.
+
+### Changed
+- **Tests & documentation (`tests/test_pe_coding_continuity.py`, `tests/test_preempt_p04_p1_p2.py`, `src/weft/umi.py`, `README.md`):** Adds permanent regression tests for uninterrupted multi-ORF continuity and birthday-floor bimodal LR rescue (225/225 tests pass; 52/52 targeted ASan+UBSan+`-ftrivial-auto-var-init=pattern`+`_GLIBCXX_ASSERTIONS` pass; 0 warnings across 5 GCC/Clang `-Wall -Wextra -Werror` builds; 0-byte ref-guided body parity vs v0.15.0) and aligns the `deduplicate_bulk_jackpots()` docstring with the shipped full-span unshrunk partition.
+
 ## v0.15.0 (2026-12-27)
 
 ### Added

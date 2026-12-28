@@ -539,3 +539,63 @@ def test_bulk_jackpot_monotone_under_tss_tes_wobble():
     assert abs(w0 - 999.0) < 1e-6 and abs(w1 - 1000.0) < 1e-6 and w1 > w0, (
         f"Non-monotone TSS/TES wobble cliff: w0={w0}, w1={w1}"
     )
+
+
+def test_lr_bimodal_clean1pct_noisy7pct_lex_kw_rescue():
+    """Bimodal mix at the birthday k floor (1% clean + 7% noisy -> same k=13, denser w=7->5) rescues noisy transcripts."""
+    rng = np.random.default_rng(1)
+    bases = np.array(list("ACGT"))
+    K = 200
+    truth = ["".join(rng.choice(bases, int(np.clip(rng.lognormal(7.2, 0.3), 700, 3500)))) for _ in range(K)]
+    noisy = set(range(K - 60, K))
+
+    def _err(s, p):
+        out = []
+        for ch in s:
+            u = rng.random()
+            if u < p * 0.4:
+                out.append("ACGT"[int(rng.integers(4))])
+            elif u < p * 0.7:
+                continue
+            elif u < p:
+                out.append(ch + "ACGT"[int(rng.integers(4))])
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    reads = [(_err(truth[k], 0.07 if k in noisy else 0.01), k) for k in range(K) for _ in range(25)]
+    rng.shuffle(reads)
+
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "mix.fq")
+        fa = os.path.join(td, "out.fa")
+        with open(fq, "w") as f:
+            for i, (s, k) in enumerate(reads):
+                q = chr(33 + (12 if k in noisy else 20)) * len(s)
+                f.write(f"@r{i}\n{s}\n+\n{q}\n")
+        weft.assemble_denovo(fq, fa, threads=4)
+        contigs, cur = [], []
+        for ln in open(fa):
+            if ln.startswith(">"):
+                if cur:
+                    contigs.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ln.strip())
+        if cur:
+            contigs.append("".join(cur))
+        assert len(contigs) >= 195, f"Expected ~200 contigs (180 clean + 20 noisy), got {len(contigs)}"
+        tr = str.maketrans("ACGT", "TGCA")
+        kmers = set()
+        for c in contigs:
+            rc = c.translate(tr)[::-1]
+            for s in (c, rc):
+                for j in range(0, len(s) - 17 + 1):
+                    kmers.add(s[j:j + 17])
+        noisy_hit = 0
+        for k in noisy:
+            t = truth[k]
+            hits = sum(1 for j in range(0, len(t) - 17 + 1, 17) if t[j:j + 17] in kmers)
+            if hits >= max(10, (len(t) // 17) // 2):
+                noisy_hit += 1
+        assert noisy_hit >= 55, f"Expected >=55/60 noisy transcripts rescued at k=13 w=7->5, got {noisy_hit}/60"

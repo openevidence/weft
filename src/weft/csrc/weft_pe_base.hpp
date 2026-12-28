@@ -496,15 +496,123 @@ struct PairedCode {
         }
         return unrestricted(m,e)+std::log1p(-term*sum);
     }
-    bool accept(const u8* a,const u8* b,int len,int m,int e,double address) const {
-        if(!m || 4LL*e>=3LL*m || unrestricted(m,e)+m*std::log(4.)<=address)return false;
+    double arrangements(const u8* a,const u8* b,int len,int m)const{
         array<int,4> x{},y{};
         for(int j=0;j<len;++j){
             if(a[j]>3 || b[-j]>3)continue;
             ++x[a[j]];++y[3-b[-j]];
         }
-        const double null=std::max(orderings(x,m),orderings(y,m));
-        return null+likelihood(m,e)>address;
+        return std::max(orderings(x,m),orderings(y,m));
+    }
+    bool accept(const u8* a,const u8* b,int len,int m,int e,double address) const {
+        if(!m || 4LL*e>=3LL*m || unrestricted(m,e)+m*std::log(4.)<=address)return false;
+        return arrangements(a,b,len,m)+likelihood(m,e)>address;
+    }
+};
+
+// A candidate RNA fragment alignment may also be a fortuitous match
+// between different transcripts. Fit the disagreement rate from the whole
+// pilot, giving observations with the same (known, different) counts one
+// common responsibility. Unordered quality pairs need not be calibrated.
+struct Disagreements {
+    using Mask = array<int,2>;
+    using Quality = pair<u8,u8>;
+    struct Group {
+        u64 n=0;
+        std::map<Quality,array<u64,2>> counts;
+        long double background=0;
+    };
+    std::map<Mask,Group> groups;
+    u64 bases=0;
+    void observe(const Reads& A,const Reads& B,size_t i,int d,Mask mask){
+        auto& group=groups[mask];++group.n;
+        const int a=std::max(0,d),b=std::max(0,-d);
+        const int length=std::min(A.len(i)-a,B.len(i)-b);
+        Mask check{};
+        for(int j=0;j<length;++j){
+            const size_t s=A.off[i]+a+j,t=B.off[i+1]-1-b-j;
+            if(A.b[s]>3 || B.b[t]>3)continue;
+            const bool different=A.b[s]+B.b[t]!=3;
+            ++group.counts[std::minmax(A.q[s],B.q[t])][different];
+            ++check[0];check[1]+=different;
+        }
+        if(check!=mask)throw std::logic_error("inconsistent RNA overlap counts");
+        bases+=mask[0];
+    }
+    using Profile=std::map<Quality,array<long double,2>>;
+    struct Fit {
+        Profile weighted;
+        long double score=0,count=0,known=0,different=0;
+    };
+    // One membership weight per group. Average the observed log
+    // probabilities over its members before computing that weight;
+    // this is a grouped approximation, not individual classification.
+    // All Bernoulli updates use Jeffreys predictive counts.
+    Fit expectation(const Profile& profile,long double prior)const{
+        const auto hit=std::log(prior),miss=std::log1p(-prior);
+        Profile law;
+        Fit out;out.score=(hit+miss)/2;
+        for(const auto& [q,x]:profile){
+            auto& f=law[q];
+            for(int i:{0,1})f[i]=std::log((x[i]+0.5L)/(x[0]+x[1]+1));
+            out.score+=(f[0]+f[1])/2;
+        }
+        for(const auto& [k,g]:groups){
+            long double code=0;
+            for(const auto& [q,x]:g.counts){
+                const auto& f=law.at(q);
+                code+=x[0]*f[0]+x[1]*f[1];
+            }
+            const auto a=hit+code/g.n,b=miss+g.background;
+            const auto small=std::exp(-std::abs(a-b));
+            const auto p=(a>=b?1:small)/(1+small);
+            out.score+=g.n*(std::max(a,b)+std::log1p(small));
+            out.count+=g.n*p;out.known+=g.n*p*k[0];out.different+=g.n*p*k[1];
+            for(const auto& [q,x]:g.counts){
+                auto& v=out.weighted[q];v[0]+=p*x[0];v[1]+=p*x[1];
+            }
+        }
+        if(!std::isfinite(out.score))throw std::logic_error("nonfinite RNA error likelihood");
+        return out;
+    }
+    double rate(){
+        Profile raw;
+        u64 n=0;
+        for(auto& [k,g]:groups){
+            // The alternative has its own unknown disagreement frequency,
+            // integrated over the complete Bernoulli Jeffreys distribution.
+            const auto [m,e]=k;
+            g.background=std::lgamma(e+0.5L)+std::lgamma(m-e+0.5L)
+                         -std::lgamma(m+1.0L)-2*std::lgamma(0.5L);
+            n+=g.n;
+            for(const auto& [q,x]:g.counts){
+                auto& v=raw[q];v[0]+=x[0];v[1]+=x[1];
+            }
+        }
+        // Equal initial odds and the empirical pilot profile. The
+        // predictive updates maximize the augmented score, which includes
+        // half a log count probability for each Bernoulli outcome. Stop
+        // when there is no representable improvement.
+        auto fit=expectation(raw,0.5L);
+        for(;;){
+            auto next=expectation(fit.weighted,(fit.count+0.5L)/(n+1.L));
+            if(next.score<=fit.score)break;
+            fit=std::move(next);
+        }
+        return (double)((fit.different+0.5L)/(fit.known+1));
+    }
+};
+
+// Score the same possible positions again under the fitted RNA library
+// rather than choosing a new mismatch frequency at each position.
+struct LibraryCode : PairedCode {
+    double same,different;
+    LibraryCode(size_t n,double p):PairedCode(n),same(std::log1p(-p)),different(std::log(p/3)){}
+    bool accept(const u8* a,const u8* b,int len,int m,int e,double address)const{
+        if(!m || 4LL*e>=3LL*m)return false;
+        const double score=(m-e)*same+e*different;
+        if(score+m*std::log(4.)<=address)return false;
+        return arrangements(a,b,len,m)+score>address;
     }
 };
 
@@ -515,7 +623,7 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
     const size_t all = raw.pairs;
     if (all == 0) return;
 
-    Scratch offsets(cf.tmp_dir);
+    Disagreements channel;
     // 4-way RC-symmetric adapter overhang detection:
     // A true sequencing adapter has low overhang 8-mer diversity (eff_ov < 4.0) paired with high
     // adjacent interior 8-mer diversity (eff_ctx >= 8.0, proving the overhang sits on many distinct
@@ -540,15 +648,10 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
     // Pool mate A and reverse-complemented mate B overhangs per side (3' and 5') so trimming
     // is strictly invariant under both all-RC and arbitrary per-pair R1/R2 swaps.
     SideHist h_3, h_5;
-    u64 tot_ov = 0, tot_err = 0;
 
-    raw.scan([&](Reads& A, Reads& B, vector<u8>& whole) {
-        const size_t N = A.n();
-        whole.assign(N, 0);
-        vector<int> D(N, 0);
-        int ml = 0;
-        for (size_t i = 0; i < N; ++i) ml = std::max(ml, std::max(A.len(i), B.len(i)));
-        const PairedCode model(ml);
+    auto classify=[&](const auto& model,const Reads& A,const Reads& B,
+                      vector<u8>& whole,vector<int>& D,vector<Disagreements::Mask>& observed){
+        const size_t N=A.n();whole.assign(N,0);D.assign(N,0);observed.resize(N);
         struct Pl {
             vector<u64> lo, hi, nn;
             void set(const u8* s, int L, bool rc) {
@@ -569,7 +672,7 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
             }
         };
         vector<std::exception_ptr> errs(cf.th);
-#pragma omp parallel num_threads(cf.th) reduction(+ : tot_ov, tot_err)
+#pragma omp parallel num_threads(cf.th)
         {
             const int tid = wpe_tid();
             Pl a, b;
@@ -603,12 +706,20 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
                     if(ok!=1)continue;
                     whole[i] = 1;
                     D[i] = bd;
-                    if (bm > bu) { tot_ov += (u64)(bm - bu); tot_err += (u64)be; }
+                    observed[i]={bm-bu,be};
                 } catch (...) { errs[tid] = std::current_exception(); }
             }
         }
         for (auto& e : errs) if (e) std::rethrow_exception(e);
-
+    };
+    auto extent=[](const Reads& A,const Reads& B){
+        int ml=0;
+        for(size_t i=0;i<A.n();++i)ml=std::max(ml,std::max(A.len(i),B.len(i)));
+        return ml;
+    };
+    raw.scan([&](Reads& A, Reads& B, vector<u8>& whole) {
+        const size_t N=A.n();vector<int> D;vector<Disagreements::Mask> observed;
+        classify(PairedCode(extent(A,B)),A,B,whole,D,observed);
         auto pack8_fwd = [](const u8* s, int pos, u32& out) -> bool {
             u32 x = 0;
             for (int z = pos; z < pos + 8; ++z) {
@@ -630,6 +741,7 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
         };
         for (size_t i = 0; i < N; ++i) {
             if (!whole[i]) continue;
+            channel.observe(A,B,i,D[i],observed[i]);
             const int La = A.len(i), Lb = B.len(i), d = D[i];
             const u8 *a = A.p(i), *b = B.p(i);
             u32 ov = 0, ctx = 0;
@@ -642,26 +754,24 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
             if (d + Lb >= La + 8 && La - d >= 8 && pack8_rc(b, Lb, La - d, ov) && pack8_rc(b, Lb, La - d - 8, ctx))
                 h_5.add((u32)rcbits(ov, 8), (u32)rcbits(ctx, 8));
         }
-        offsets.put(whole);
-        offsets.put(D);
     });
 
     const bool trim_3 = h_3.is_adapter();
     const bool trim_5 = h_5.is_adapter();
 
-    lib.ov_bases = tot_ov;
-    if (tot_ov >= 10000) {
-        lib.eps_est = std::clamp(0.5 * (double)tot_err / (double)tot_ov, 0.0005, 0.05);
+    // The pilot's measured base count determines the existing coverage
+    // fallback. Each disagreement is shared by the two measured copies.
+    const double rate=channel.rate();
+    lib.ov_bases = channel.bases;
+    if (lib.ov_bases >= 10000) {
+        lib.eps_est = std::clamp(0.5 * rate, 0.0005, 0.05);
     } else {
         lib.eps_est = cf.eps_est;
     }
 
-    offsets.start();
     raw.scan([&](Reads& A, Reads& B, vector<u8>& whole) {
-        const size_t N = A.n();
-        vector<int> D;
-        offsets.get(whole);
-        offsets.get(D);
+        const size_t N=A.n();vector<int> D;vector<Disagreements::Mask> observed;
+        classify(LibraryCode(extent(A,B),rate),A,B,whole,D,observed);
         auto bounds_of = [&](size_t i) -> pair<int, int> {
             const int d = D[i], La = A.len(i), Lb = B.len(i);
             const int lo = (d < 0) ? (trim_3 ? 0 : d) : ((d > 0 && trim_5) ? d : 0);

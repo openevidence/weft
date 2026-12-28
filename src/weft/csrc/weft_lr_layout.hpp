@@ -2891,28 +2891,28 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
     int D = cf.D > 0 ? cf.D : pi.D;
     int D_max = D;
     vector<Read> unclustered;
-    const bool allow_residual = (!cf.k && cf.eps <= 0.0 && k > 11);
+    const bool allow_residual = (!cf.k && !cf.w && cf.eps <= 0.0 && (k > 11 || w > 3));
     vector<Iso> r = run_layout_pass(R, cf, k, w, eps, D, allow_residual ? &unclustered : nullptr, tm);
     // Residual pass(es) on unclustered reads: if a noisier subpopulation (e.g., Q12-Q13 simplex reads
-    // mixed into a Q27+ HiFi/duplex library) was left unclustered at large k, calibrate (k2, w2, eps2)
-    // strictly on the unclustered subset and assemble whenever k2 < k. Uniform libraries exit immediately.
-    int prev_k = k;
-    while (allow_residual && prev_k > 11 && unclustered.size() >= 4) {
+    // mixed into a Q20+ HiFi/duplex library) was left unclustered at sparse (k, w), calibrate
+    // (k2, w2, eps2) strictly on the unclustered subset against the full-library collision floor G
+    // and re-run whenever (k2, w2) < (prev_k, prev_w) lexicographically (shorter k2, or same k2
+    // with denser syncmer window w2). Uniform libraries exit immediately with zero extra work.
+    int prev_k = k, prev_w = w;
+    while (allow_residual && (prev_k > 11 || prev_w > 3) && unclustered.size() >= 4) {
         std::sort(unclustered.begin(), unclustered.end(), Read::before);
         Pilot pi2 = pilot_error(unclustered, cf.threads, cf.stranded);
         if (pi2.npairs < 4) break;
-        // Calibrate k2 against the full-library collision floor G so the residual pass
-        // activates strictly when pi2.eps is genuinely higher (bimodal/multimodal noise),
-        // never merely because |unclustered| < |R| on a uniform library.
         auto [k2, w2] = choose_seed_kw(pi2.eps, G, cf);
-        if (k2 >= prev_k) break;
+        if (k2 > prev_k || (k2 == prev_k && w2 >= prev_w)) break;
         int D2 = cf.D > 0 ? cf.D : pi2.D;
         D_max = std::max(D_max, D2);
         vector<Read> next_unclustered;
         vector<Iso> r2 = run_layout_pass(unclustered, cf, k2, w2, pi2.eps, D2,
-                                         k2 > 11 ? &next_unclustered : nullptr, tm);
+                                         (k2 > 11 || w2 > 3) ? &next_unclustered : nullptr, tm);
         for (auto& x : r2) r.push_back(std::move(x));
         prev_k = k2;
+        prev_w = w2;
         unclustered.swap(next_unclustered);
     }
     vector<Read>().swap(unclustered);
