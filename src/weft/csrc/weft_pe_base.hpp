@@ -150,7 +150,7 @@ struct Cfg {
     double per = 30.0;
     double cap = 4.0;
     int gapmax = 600;
-    int ov = 8;
+    double footprint = 0;
     double deepc = 8.0;
 
     bool is_stranded() const { return stranded_mode == 1 || stranded_mode == 2; }
@@ -419,7 +419,7 @@ struct Library {
     u64 bases = 0;
     double mean_rlen = 100.0;
     double eps_est = 0.005;
-    u64 ov_bases = 0;
+    u64 ov_bases = 0, arm_words = 0, arms = 0;
 
     explicit Library(const string& tmp_dir = "") : data(tmp_dir) {}
 
@@ -428,6 +428,10 @@ struct Library {
         ++blocks;
         pairs += a.n();
         bases += a.b.size() + b.b.size();
+        if (!whole.empty()) for (const Reads* r : {&a,&b})
+            for (size_t i=0;i<r->n();++i) if (r->len(i)>=K) {
+                arm_words+=(u64)(r->len(i)-K+1);++arms;
+            }
     }
     template <class F> void scan(F&& visit) {
         data.start();
@@ -458,6 +462,49 @@ struct Library {
             append(a, b, {});
         }
         mean_rlen = pairs > 0 ? (double)bases / (2.0 * (double)pairs) : 100.0;
+    }
+};
+
+// Evidence against independent within-arm permutations, conditioned on
+// missing observations, lengths and letter counts on both arms.
+struct PairedCode {
+    vector<double> fact;
+    explicit PairedCode(size_t n):fact(n+2) {
+        for(size_t i=1;i<fact.size();++i)fact[i]=fact[i-1]+std::log((double)i);
+    }
+    double orderings(array<int,4>& n,int length) const {
+        std::sort(n.begin(),n.end());
+        double f=fact[length];
+        for(int k:n)f-=fact[k];
+        return f;
+    }
+    // Integrate the copying probability over its full unit interval.
+    // Equivalently integrate the mismatch rate from 0 to 3/4. Above
+    // 3/4 observed mismatches no positive copying evidence is possible.
+    double unrestricted(int m,int e) const {
+        return fact[e]+fact[m-e]-fact[m+1]-e*std::log(3.)+std::log(4./3.);
+    }
+    double likelihood(int m,int e) const {
+        // I_(3/4)(e+1,m-e+1) = 1 - Pr[Binom(m+1,3/4) <= e].
+        const auto n=m+1;
+        const auto term=std::exp(fact[n]-fact[e]-fact[n-e]+e*std::log(3.)-n*std::log(4.));
+        double sum=1,prev=1;
+        for(int j=e;j>0;--j){
+            prev*=j/(3.*(n-j+1));
+            if(sum+prev==sum)break;
+            sum+=prev;
+        }
+        return unrestricted(m,e)+std::log1p(-term*sum);
+    }
+    bool accept(const u8* a,const u8* b,int len,int m,int e,double address) const {
+        if(!m || 4LL*e>=3LL*m || unrestricted(m,e)+m*std::log(4.)<=address)return false;
+        array<int,4> x{},y{};
+        for(int j=0;j<len;++j){
+            if(a[j]>3 || b[-j]>3)continue;
+            ++x[a[j]];++y[3-b[-j]];
+        }
+        const double null=std::max(orderings(x,m),orderings(y,m));
+        return null+likelihood(m,e)>address;
     }
 };
 
@@ -501,8 +548,7 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
         vector<int> D(N, 0);
         int ml = 0;
         for (size_t i = 0; i < N; ++i) ml = std::max(ml, std::max(A.len(i), B.len(i)));
-        vector<double> lg(ml + 2, EDIT);
-        for (int m = 1; m <= ml; ++m) lg[m] = std::log((double)m) / std::log(4.0) + EDIT;
+        const PairedCode model(ml);
         struct Pl {
             vector<u64> lo, hi, nn;
             void set(const u8* s, int L, bool rc) {
@@ -535,12 +581,11 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
                     if (!La || !Lb) continue;
                     a.set(A.p(i), La, false);
                     b.set(B.p(i), Lb, true);
-                    const double pick = std::log((double)all * (La + Lb)) / std::log(4.0);
-                    int bd = 0, be = 0, bm = 0, bu = 0, ok = 0;
-                    double bs = -1e9;
+                    const double pick=std::log((double)all*((double)La+Lb-1.));
+                    int bd=0,be=0,bm=0,bu=0,ok=0;
                     for (int d = -(Lb - 1); d < La; ++d) {
                         const int sa = std::max(0, d), sb = std::max(0, -d), m = std::min(La - sa, Lb - sb);
-                        if (m < pick) continue;
+                        if (m*std::log(4.)<=pick) continue;
                         int e = 0, u = 0;
                         for (int z = 0; z < m; z += 64) {
                             const u64 k = m - z >= 64 ? ~0ULL : (1ULL << (m - z)) - 1;
@@ -549,23 +594,13 @@ static void merge_mates(Library& lib, const vector<string>& f1, const vector<str
                                                     (Pl::at(a.hi, sa + z) ^ Pl::at(b.hi, sb + z))) &
                                                    k & ~nn);
                             u += popcnt64_portable(nn);
-                            if (e * 2.5 > m) break;
+                            if (4LL*e>=3LL*m) break;
                         }
-                        const double s = m - u - e * lg[m];
-                        if (s >= pick) ++ok;
-                        if (s > bs) { bs = s; bd = d; be = e; bm = m; bu = u; }
+                        if(!model.accept(A.p(i)+sa,B.p(i)+Lb-1-sb,m,m-u,e,pick))continue;
+                        bd=d;be=e;bm=m;bu=u;
+                        if(++ok>1)break;
                     }
-                    if (ok != 1) continue;
-                    int c[4] = {0, 0, 0, 0}, t = 0;
-                    for (int z = std::max(0, bd); z < std::max(0, bd) + bm; ++z) {
-                        if (A.p(i)[z] < 4) { ++c[A.p(i)[z]]; ++t; }
-                        const u8 y = B.p(i)[Lb - 1 - (z - bd)];
-                        if (y < 4) { ++c[3 - y]; ++t; }
-                    }
-                    if (t == 0) continue;
-                    double pp = 0.0;
-                    for (int x : c) pp += (double)x * x / ((double)t * t);
-                    if (-0.5 * t * std::log(pp) / std::log(4.0) - be * lg[bm] < pick) continue;
+                    if(ok!=1)continue;
                     whole[i] = 1;
                     D[i] = bd;
                     if (bm > bu) { tot_ov += (u64)(bm - bu); tot_err += (u64)be; }

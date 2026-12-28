@@ -101,13 +101,13 @@ class Umis {
     const Sample& S;
     const int c;
     Molecules N;  // the result
-    void put(const View& v, int strand, const Molecule& m, u32 copies, u32 cell, u64 salt) {
+    void put(const View& v, int strand, const Molecule& m, u32 copies, u32 kinds, u32 cell, u64 salt) {
         const int n = v.b.size();
         u64 h = Molecules::content(v.b.data(), n, v.cut, strand, S.size[c]);
         if (salt) h = mix(h ^ salt);
         const int info = strand | (m.whole && !v.gap()) << 3 | (int)(h >> 61) << 4 | Molecules::bits(m.doubt);
         const Owner o{cell, copies};
-        N.add(v.b.data(), v.right.data(), n, {v.cut, (u16)info, copies, 1, m.places, m.ends}, m.tail, &o, 1);
+        N.add(v.b.data(), v.right.data(), n, {v.cut, (u16)info, copies, kinds, m.places, m.ends}, m.tail, &o, 1);
     }
     Umis(const Sample& s, int chrom) : S(s), c(chrom), N(true) {}
     // The molecules of these reads
@@ -150,7 +150,7 @@ class Umis {
             for (b = a; b < v.size() && v[b].strand == strand && v[b].o.cell == cell;) {
                 if (!v[b].o.bases) {  // without a UMI copies are no evidence
                     const Molecule m = molecule(v[b]);
-                    put(m.v, strand, m, m.reads, cell, name), ++b;
+                    put(m.v, strand, m, m.reads, 1, cell, name), ++b;
                     continue;
                 }
                 const size_t first = x.size(), e = b;
@@ -161,20 +161,85 @@ class Umis {
                     if (k == x.size()) x.push_back(m);
                 }
             }
-            std::sort(x.begin(), x.end());
-            near(x);
-            for (auto& m : x)
-                if (!m.gone) put(m.v, strand, m, 1, cell, mix(name ^ mix(m.umi ^ (u64)m.bases << 56)));
+            // Partition x into disjoint overlapping genomic islands ([start, end) sweep-line
+            // components — the exact collision domain of join()) so UMI MDL testing and
+            // birthday-collision correction stay strictly local to each locus, independent
+            // of unrelated genes elsewhere on the chromosome or Job splits at MUCH.
+            std::sort(x.begin(), x.end(), [](const Molecule& u, const Molecule& w) {
+                const int ul = u.v.b.empty() ? 0 : u.v.b.front().first;
+                const int wl = w.v.b.empty() ? 0 : w.v.b.front().first;
+                if (ul != wl) return ul < wl;
+                const int ur = u.v.b.empty() ? 0 : u.v.b.back().second;
+                const int wr = w.v.b.empty() ? 0 : w.v.b.back().second;
+                if (ur != wr) return ur < wr;
+                return u < w;
+            });
+            vector<Molecule> isl;
+            for (size_t ia = 0, ib; ia < x.size(); ia = ib) {
+                int max_end = x[ia].v.b.empty() ? 0 : x[ia].v.b.back().second;
+                for (ib = ia + 1; ib < x.size(); ++ib) {
+                    const int st = x[ib].v.b.empty() ? 0 : x[ib].v.b.front().first;
+                    if (st >= max_end) break;
+                    const int en = x[ib].v.b.empty() ? 0 : x[ib].v.b.back().second;
+                    if (en > max_end) max_end = en;
+                }
+                isl.assign(x.begin() + (ptrdiff_t)ia, x.begin() + (ptrdiff_t)ib);
+                std::sort(isl.begin(), isl.end());
+                near(isl, S.wrong);
+                // Per-island birthday-collision multiplicity correction (-ln(1 - f) / f) per UMI length,
+                // distributed deterministically via cumulative rounding over canonical UMI order.
+                std::array<u32, 33> alive{};
+                for (const auto& m : isl)
+                    if (!m.gone && m.bases < alive.size()) ++alive[m.bases];
+                std::array<double, 33> mult{}, acc{};
+                std::array<u64, 33> emitted{};
+                for (int L = 1; L < (int)alive.size(); ++L) {
+                    if (!alive[L]) continue;
+                    const double space = std::pow(4.0, (double)std::min(L, 12));
+                    const double f_occ = std::min((double)alive[L] / std::max(space, 1.0), 0.99);
+                    mult[L] = (f_occ > 1e-6) ? (-std::log(1.0 - f_occ) / f_occ) : 1.0;
+                }
+                for (auto& m : isl) {
+                    if (m.gone) continue;
+                    u32 copies = 1;
+                    if (m.bases > 0 && m.bases < alive.size()) {
+                        acc[m.bases] += mult[m.bases];
+                        const u64 target = (u64)std::llround(acc[m.bases]);
+                        copies = (u32)std::max<u64>(1, target > emitted[m.bases] ? target - emitted[m.bases] : 1);
+                        emitted[m.bases] += copies;
+                    }
+                    put(m.v, strand, m, copies, copies, cell, mix(name ^ mix(m.umi ^ (u64)m.bases << 56)));
+                }
+            }
         }
         return Coded(N);
     }
-    // Of UMIs that differ in one base, that with more reads gets the others
-    static void near(vector<Molecule>& x) {
+    // Scale-invariant Negative-Binomial error-channel MDL test (mirrors umi.py / weft_core.cpp):
+    // returns true if c_minor is statistically a distinct real UMI rather than a 1-bp sequencing error.
+    static bool distinct_umi(double c_minor, double c_parent, double eps_umi, int umi_len, size_t n_tests) {
+        if (c_minor <= 0.0 || c_parent <= 0.0) return false;
+        const double eps = std::max(eps_umi, 1e-4);
+        const double mu0 = std::max(eps * c_parent, 1e-6);
+        if (c_minor <= mu0) return false;
+        constexpr double phi = 0.05;
+        constexpr double r = 1.0 / phi;
+        const double ll1 = c_minor * std::log(c_minor / (c_minor + r)) + r * std::log(r / (c_minor + r));
+        const double ll0 = c_minor * std::log(mu0 / (mu0 + r)) + r * std::log(r / (mu0 + r));
+        const double llr = std::max(0.0, ll1 - ll0);
+        const double n_eff = c_parent / (1.0 + phi * eps * c_parent);
+        const double penalty = 0.5 * std::log(n_eff + 1.0)
+                             + std::log((double)std::max(3 * umi_len, 2))
+                             + std::log((double)std::max<size_t>(n_tests, 1));
+        return llr > penalty;
+    }
+    // Of UMIs that differ in one base, merge a lower-count neighbor only when it is explainable as a sequencing error
+    static void near(vector<Molecule>& x, double eps_umi) {
         typedef tuple<u8, u64, u32> Name;
         vector<Name> name;
         for (u32 i = 0; i < x.size(); ++i) name.push_back({x[i].bases, x[i].umi, i});
         std::sort(name.begin(), name.end());
         vector<u32> like;
+        const size_t n_tests = std::max<size_t>(x.size(), 1);
         for (u32 i = 0; i < x.size(); ++i) {
             if (x[i].gone) continue;
             like.clear();
@@ -186,8 +251,13 @@ class Umis {
                         like.push_back(std::get<2>(*n));
                 }
             std::sort(like.begin(), like.end());
-            for (u32 j : like)
-                if (!x[j].gone && x[j].reads < x[i].reads && add(x[i], x[j])) x[j].gone = true;
+            for (u32 j : like) {
+                if (x[j].gone || x[j].reads >= x[i].reads) continue;
+                if (distinct_umi((double)x[j].reads, (double)x[i].reads + (double)x[j].reads,
+                                 eps_umi, (int)x[i].bases, n_tests))
+                    continue;
+                if (add(x[i], x[j])) x[j].gone = true;
+            }
         }
     }
 

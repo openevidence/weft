@@ -234,6 +234,24 @@ def deduplicate_bulk_jackpots(meus: List[MEU]) -> List[MEU]:
     if not coord_meus:
         return list(pass_through)
 
+    # Infer locus-level source/sink nodes from all observed paths so full-length
+    # start-to-end paths are never pooled against internal staggered fragments.
+    has_pred: set = set()
+    has_succ: set = set()
+    for m in meus:
+        for p in (m.path, m.mate_path):
+            if p and len(p) >= 2:
+                for u, v in zip(p, p[1:]):
+                    has_succ.add(u)
+                    has_pred.add(v)
+
+    def _is_full_span(m: MEU) -> bool:
+        if not m.path:
+            return False
+        first_node = m.path[0]
+        last_node = m.mate_path[-1] if m.mate_path else m.path[-1]
+        return (first_node not in has_pred) and (last_node not in has_succ)
+
     coord_totals: Dict[Tuple[Tuple[int, ...], Optional[Tuple[int, ...]], int, int, int], float] = defaultdict(float)
     coord_rep: Dict[Tuple[Tuple[int, ...], Optional[Tuple[int, ...]], int, int, int], MEU] = {}
     for m in coord_meus:
@@ -242,21 +260,40 @@ def deduplicate_bulk_jackpots(meus: List[MEU]) -> List[MEU]:
         if key not in coord_rep:
             coord_rep[key] = m
 
-    depths = sorted(coord_totals.values())
-    med_d = float(depths[len(depths) // 2]) if depths else 1.0
-    tau = max(5.0 * med_d, 10.0)
+    full_keys = [k for k, rep in coord_rep.items() if _is_full_span(rep)]
+    frag_keys = [k for k, rep in coord_rep.items() if not _is_full_span(rep)]
+
+    # Full-span source-to-sink paths represent complete full-length molecules whose
+    # canonical TSS/TES coordinates legitimately recur with small 1-2 bp end jitter;
+    # keep them strictly unshrunk while coordinate-shrinking internal fragments.
+
+    def _shrink_pool(keys: List[Tuple[Tuple[int, ...], Optional[Tuple[int, ...]], int, int, int]], do_shrink: bool) -> List[MEU]:
+        if not keys:
+            return []
+        if not do_shrink:
+            res = []
+            for key in keys:
+                rep = coord_rep[key]
+                res.append(MEU(
+                    path=rep.path, mate_path=rep.mate_path, weight=float(coord_totals[key]),
+                    cell_id=rep.cell_id, start_bp=rep.start_bp, end_bp=rep.end_bp, err_rate=rep.err_rate,
+                ))
+            return res
+        depths = sorted(coord_totals[k] for k in keys)
+        med_d = float(depths[len(depths) // 2])
+        tau = max(5.0 * med_d, 10.0)
+        res = []
+        for key in keys:
+            c = coord_totals[key]
+            w_eff = c if c <= tau else (tau + math.log1p(c - tau))
+            rep = coord_rep[key]
+            res.append(MEU(
+                path=rep.path, mate_path=rep.mate_path, weight=float(w_eff),
+                cell_id=rep.cell_id, start_bp=rep.start_bp, end_bp=rep.end_bp, err_rate=rep.err_rate,
+            ))
+        return res
 
     out: List[MEU] = list(pass_through)
-    for key, c in coord_totals.items():
-        w_eff = c if c <= tau else (tau + math.log1p(c - tau))
-        rep = coord_rep[key]
-        out.append(MEU(
-            path=rep.path,
-            mate_path=rep.mate_path,
-            weight=float(w_eff),
-            cell_id=rep.cell_id,
-            start_bp=rep.start_bp,
-            end_bp=rep.end_bp,
-            err_rate=rep.err_rate,
-        ))
+    out.extend(_shrink_pool(full_keys, False))
+    out.extend(_shrink_pool(frag_keys, True))
     return out

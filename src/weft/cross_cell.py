@@ -125,100 +125,109 @@ def refine_unphased_bridges_cross_cell(
         ss_tot = float(np.sum((Q_frac - Q_frac.mean(axis=0, keepdims=True)) ** 2))
         r2_fit = 1.0 - (ss_res / max(ss_tot, 1e-12))
 
-        # Exact zero-RNG depth-stratified cross-cell covariance test (matching C++ engine):
-        # Exact complete permutation enumeration when prod(m_s!) <= 5,040 (nv = 5..8), and exact Kazi-Aoual (1995)
-        # 4th-moment distribution-free permutation variance + bounded Beta tail above that.
+        # Exact zero-RNG, order-invariant, heteroscedasticity-robust cross-cell test (mirrors C++ engine):
+        # (1) For Sv <= 7 (Sv! <= 5,040): exact complete global permutation enumeration.
+        # (2) Above that: max of global Kazi-Aoual (1995) 4th-moment Beta permutation tail and
+        #     MacKinnon-White HC3 heteroscedasticity-consistent multivariate Wald F-test.
         P_cent = P_frac - P_frac.mean(axis=0, keepdims=True)
         Q_cent = Q_frac - Q_frac.mean(axis=0, keepdims=True)
         Sv = P_cent.shape[0]
         if Sv < 3:
             p_val = 1.0
-        else:
-            cell_depths = (P_c.sum(axis=1) + Q_c.sum(axis=1))
-            depth_ord = np.argsort(cell_depths, kind="mergesort")
-            strata_sz = Sv if Sv < 8 else min(16, max(4, Sv // 8))
-            strata = []
-            for st in range(0, Sv, strata_sz):
-                en = min(Sv, st + strata_sz)
-                if strata and (en - st) < 4:
-                    strata[-1] = depth_ord[strata[-1][0]:en] if isinstance(strata[-1], tuple) else np.concatenate([strata[-1], depth_ord[st:en]])
-                else:
-                    strata.append(depth_ord[st:en])
-            tot_p = 1
-            for s_idx in strata:
-                m = len(s_idx)
-                if m > 7:
-                    tot_p = 100000
-                    break
-                tot_p *= math.factorial(m)
-                if tot_p > 5040:
-                    break
-            if tot_p <= 5040:
-                obs_stat = float(np.sum((P_cent.T @ Q_cent) ** 2))
-                if obs_stat <= 1e-18:
-                    p_val = 1.0
-                else:
-                    p_lists = [list(itertools.permutations(range(len(s_idx)))) for s_idx in strata]
-                    exceed = 0
-                    for combo in itertools.product(*p_lists):
-                        C = np.zeros((D_pre, D_suf), dtype=float)
-                        for s_idx, perm in zip(strata, combo):
-                            C += P_cent[s_idx].T @ Q_cent[s_idx[list(perm)]]
-                        if float(np.sum(C * C)) >= obs_stat - 1e-12:
-                            exceed += 1
-                    p_val = float(exceed) / float(tot_p)
+        elif Sv <= 7:
+            obs_stat = float(np.sum((P_cent.T @ Q_cent) ** 2))
+            if obs_stat <= 1e-18:
+                p_val = 1.0
             else:
-                As, Bs, dXs, dYs, ms = [], [], [], [], []
-                C_obs = np.zeros((D_pre, D_suf), dtype=float)
-                for s_idx in strata:
-                    m = len(s_idx)
-                    if m < 2:
-                        continue
-                    Xs = P_cent[s_idx] - P_cent[s_idx].mean(axis=0, keepdims=True)
-                    Ys = Q_cent[s_idx] - Q_cent[s_idx].mean(axis=0, keepdims=True)
-                    As.append(Xs.T @ Xs)
-                    Bs.append(Ys.T @ Ys)
-                    dXs.append(float(np.sum(np.sum(Xs ** 2, axis=1) ** 2)))
-                    dYs.append(float(np.sum(np.sum(Ys ** 2, axis=1) ** 2)))
-                    ms.append(float(m))
-                    C_obs += Xs.T @ Ys
-                obs_stat = float(np.sum(C_obs * C_obs))
-                M_sqrt = sum(float(np.sqrt(np.linalg.norm(A, "fro") * np.linalg.norm(B, "fro"))) for A, B in zip(As, Bs))
-                M_T = M_sqrt * M_sqrt
-                if M_T <= 1e-24 or obs_stat <= 0.0:
-                    p_val = 1.0
+                tot_p = math.factorial(Sv)
+                exceed = 0
+                for perm in itertools.permutations(range(Sv)):
+                    C = P_cent.T @ Q_cent[list(perm)]
+                    if float(np.sum(C * C)) >= obs_stat - 1e-12:
+                        exceed += 1
+                p_val = float(exceed) / float(tot_p)
+        else:
+            # (a) Global unstratified Kazi-Aoual (1995) 4th-moment Beta permutation tail
+            p_perm = 1.0
+            A_g = P_cent.T @ P_cent
+            B_g = Q_cent.T @ Q_cent
+            C_obs = P_cent.T @ Q_cent
+            dX = float(np.sum(np.sum(P_cent ** 2, axis=1) ** 2))
+            dY = float(np.sum(np.sum(Q_cent ** 2, axis=1) ** 2))
+            obs_stat = float(np.sum(C_obs * C_obs))
+            A1 = float(np.trace(A_g)); B1 = float(np.trace(B_g))
+            A2 = float(np.sum(A_g * A_g)); B2 = float(np.sum(B_g * B_g))
+            M_T = float(np.sqrt(A2) * np.sqrt(B2))
+            if M_T > 1e-24 and obs_stat > 0.0:
+                m1 = float(Sv); df1 = m1 - 1.0
+                mu_T = (A1 * B1) / df1
+                t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m1 + 1.0) * (m1 - 2.0))
+                t2 = (m1 * (m1 + 1.0) * dX - df1 * (A1 * A1 + 2.0 * A2)) * (m1 * (m1 + 1.0) * dY - df1 * (B1 * B1 + 2.0 * B2)) / (m1 * df1 * (m1 + 1.0) * (m1 - 2.0) * (m1 - 3.0))
+                var_T = max(0.0, t1 + t2)
+                R2 = min(1.0, max(0.0, obs_stat / M_T))
+                mu_R = mu_T / M_T
+                var_R = var_T / (M_T * M_T)
+                if mu_R <= 1e-12 or mu_R >= 1.0 - 1e-12 or var_R <= 1e-18:
+                    p_perm = 0.0 if R2 > mu_R + 1e-9 else 1.0
                 else:
-                    R2 = min(1.0, max(0.0, obs_stat / M_T))
-                    mu_T = 0.0
-                    var_T = 0.0
-                    G = len(As)
-                    for i_s in range(G):
-                        m1 = ms[i_s]
-                        df1 = m1 - 1.0
-                        A1 = float(np.trace(As[i_s])); B1 = float(np.trace(Bs[i_s]))
-                        A2 = float(np.sum(As[i_s] * As[i_s])); B2 = float(np.sum(Bs[i_s] * Bs[i_s]))
-                        mu_T += (A1 * B1) / df1
-                        if m1 >= 4.0:
-                            t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m1 + 1.0) * (m1 - 2.0))
-                            t2 = (m1 * (m1 + 1.0) * dXs[i_s] - df1 * (A1 * A1 + 2.0 * A2)) * (m1 * (m1 + 1.0) * dYs[i_s] - df1 * (B1 * B1 + 2.0 * B2)) / (m1 * df1 * (m1 + 1.0) * (m1 - 2.0) * (m1 - 3.0))
-                            var_T += max(0.0, t1 + t2)
-                        elif m1 >= 3.0:
-                            var_T += 0.5 * (A2 * B2) / (df1 * df1)
-                        for j_s in range(i_s + 1, G):
-                            df2 = ms[j_s] - 1.0
-                            trAA = float(np.sum(As[i_s] * As[j_s]))
-                            trBB = float(np.sum(Bs[i_s] * Bs[j_s]))
-                            var_T += 4.0 * (trAA * trBB) / (df1 * df2)
-                    mu_R = mu_T / M_T
-                    var_R = var_T / (M_T * M_T)
-                    if mu_R <= 1e-12 or mu_R >= 1.0 - 1e-12 or var_R <= 1e-18:
-                        p_val = 0.0 if R2 > mu_R + 1e-9 else 1.0
+                    var_R = min(var_R, 0.99 * mu_R * (1.0 - mu_R))
+                    ab = (mu_R * (1.0 - mu_R) / var_R) - 1.0
+                    a_b = max(1e-3, mu_R * ab)
+                    b_b = max(1e-3, (1.0 - mu_R) * ab)
+                    p_perm = float(betainc(b_b, a_b, max(0.0, 1.0 - R2)))
+
+            # (b) MacKinnon-White HC3 heteroscedasticity-consistent multivariate Wald F-test
+            # evaluated via active-subspace symmetric eigendecomposition on G = U^T U and Sig
+            # (exact mirror of C++ sym_eigh in weft_core.cpp).
+            p_hc3 = 1.0
+            p_dim = D_pre - 1
+            q_dim = D_suf - 1
+            if p_dim >= 1 and q_dim >= 1 and Sv > 3:
+                U = P_cent[:, :p_dim]
+                V = Q_cent[:, :q_dim]
+                G_mat = U.T @ U
+                ev_g, Q_g = np.linalg.eigh(G_mat)
+                max_eg = float(np.max(ev_g)) if ev_g.size else 0.0
+                act_g = np.where(ev_g > 1e-10 * max_eg)[0] if max_eg > 1e-24 else np.array([], dtype=int)
+                r_p = int(act_g.size)
+                if r_p >= 1 and Sv <= r_p + 2:
+                    p_hc3 = p_perm
+                elif r_p >= 1:
+                    ev_act = ev_g[act_g]
+                    U_act = U @ Q_g[:, act_g]
+                    B_act = (U_act.T @ V) / ev_act[:, None]
+                    b_vec = B_act.reshape(-1)
+                    b_norm2 = float(np.dot(b_vec, b_vec))
+                    if b_norm2 <= 1e-18:
+                        p_hc3 = 1.0
                     else:
-                        var_R = min(var_R, 0.99 * mu_R * (1.0 - mu_R))
-                        ab = (mu_R * (1.0 - mu_R) / var_R) - 1.0
-                        a_b = max(1e-3, mu_R * ab)
-                        b_b = max(1e-3, (1.0 - mu_R) * ab)
-                        p_val = float(betainc(b_b, a_b, max(0.0, 1.0 - R2)))
+                        Z_act = U_act / ev_act[None, :]
+                        h_diag = (1.0 / float(Sv)) + np.sum(U_act * Z_act, axis=1)
+                        denom = np.maximum(1.0 - h_diag, 1e-3)[:, None]
+                        E_hc = (V - U_act @ B_act) / denom
+                        d_act = r_p * q_dim
+                        W_rows = (Z_act[:, :, None] * E_hc[:, None, :]).reshape(Sv, d_act)
+                        Sig = W_rows.T @ W_rows
+                        ev_s, Q_s = np.linalg.eigh(Sig)
+                        max_es = float(np.max(ev_s)) if ev_s.size else 0.0
+                        if max_es <= 1e-24:
+                            p_hc3 = 0.0
+                        else:
+                            tol_s = 1e-10 * max_es
+                            proj = Q_s.T @ b_vec
+                            act_s = ev_s > tol_s
+                            null_norm2 = float(np.sum(proj[~act_s] ** 2))
+                            r_hc = int(np.sum(act_s))
+                            if null_norm2 > 1e-12 * b_norm2:
+                                p_hc3 = 0.0
+                            elif r_hc >= 1:
+                                W_stat = float(np.sum((proj[act_s] ** 2) / ev_s[act_s]))
+                                if W_stat > 0.0:
+                                    df2 = float(max(1, Sv - r_p - 1))
+                                    p_hc3 = float(betainc(0.5 * df2, 0.5 * float(r_hc), df2 / (df2 + W_stat)))
+            else:
+                p_hc3 = p_perm
+            p_val = max(p_perm, p_hc3)
 
         # Strict acceptance: Bonferroni-corrected permutation p <= alpha_bonf AND tight simplex fit (R^2 >= 0.80)
         # AND non-degenerate transition matrix (max entry meaningfully above uniform)!

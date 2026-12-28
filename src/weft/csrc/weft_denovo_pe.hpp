@@ -3,6 +3,8 @@
 // clean error codes (open/parse/disk-full), and exact n_loci reporting.
 #pragma once
 #include "weft_pe_paths.hpp"
+#include "weft_pe_flow.hpp"
+#include "weft_pe_overlap.hpp"
 
 namespace wpe {
 
@@ -42,6 +44,7 @@ static vector<Out> assemble_pe(const vector<string>& r1_in, const vector<string>
             Library lib(cf.tmp_dir);
             merge_mates(lib, f1, f2, cf);
             mean_rlen = lib.mean_rlen;
+            if (lib.arms) cf.footprint=(double)lib.arm_words/lib.arms;
             if (lib.pairs == 0 || lib.bases < (u64)K) return {};
             cf.mininfo = std::clamp(std::log(std::max(1.0, (double)lib.bases)) / std::log(4.0), 11.5, 14.5);
             Index index;
@@ -51,7 +54,16 @@ static vector<Out> assemble_pe(const vector<string>& r1_in, const vector<string>
             fragments.map(lib, G, index, cf);
         }
         link_holes(G, fragments, cf);
-        book.build(G, fragments, cf, mean_rlen);
+        {
+            overlap::Chains index;
+            index.fit(G,cf.th,cf.footprint);
+            Graph H=index.collapse(G);
+            Fragments mapped(cf.tmp_dir);
+            index.transport(H,fragments,mapped);
+            G=std::move(H);
+            flow::build(G,mapped,book,cf,mean_rlen);
+        }
+        if (out_n_unitigs) *out_n_unitigs = G.n();
         if (book.rows.empty()) return {};
         n_loci = solve_all(G, cf, book, selected);
         if (out_n_loci) *out_n_loci = n_loci;

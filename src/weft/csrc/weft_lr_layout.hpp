@@ -2685,23 +2685,12 @@ static void consolidate(vector<Iso>& r, const Cfg& cf, int D) {
     }
 }
 
-static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
-    Timer tm;
-    auto order = [&]() {
-        R.erase(std::remove_if(R.begin(), R.end(), [](const Read& r) { return r.size() < 100; }), R.end());
-        std::sort(R.begin(), R.end(), Read::before);
-    };
-    order();
-    Pilot pi = pilot_error(R, cf.threads, cf.stranded);
-    double G = 0;
-    for (auto& r : R) G += r.size();
-    double eps =
-        cf.eps > 0 ? cf.eps : pi.eps;  // seeds: shortest length that is unique in the sample, longer while >= 74% of seeds
-                                       // survive two reads' errors; density so that a 200-base overlap still shares ~8 seeds
-    int k =
-        cf.k ? cf.k
-             : (std::max((int)std::ceil(std::log(std::max(16.0, 2 * G)) / std::log(4.0)),
-                         std::min(31, (int)(0.15 / std::max(eps, 1e-3)))) | 1);
+static std::pair<int, int> choose_seed_kw(double eps, double G, const Cfg& cf) {
+    // seeds: shortest length that is unique in the sample, longer while >= 74% of seeds
+    // survive two reads' errors; density so that a 200-base overlap still shares ~8 seeds
+    int k = cf.k ? cf.k
+                 : (std::max((int)std::ceil(std::log(std::max(16.0, 2 * G)) / std::log(4.0)),
+                             std::min(31, (int)(0.15 / std::max(eps, 1e-3)))) | 1);
     k = std::min(31, std::max(11, k | 1));
     int w_raw = cf.w ? cf.w : std::max(3, ((int)(25 * std::pow(1.0 - eps, 2.0 * k)) - 1) | 1);
     // Guarantee sm = k - w + 1 >= 6 ALWAYS (prevents negative-shift UB & sh[-2] underflow at eps in [0.009, 0.036] and on nulls!)
@@ -2709,15 +2698,23 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
     if ((w_max & 1) == 0 && w_max > 1) --w_max;
     int w = std::min(w_raw, w_max);
     if (w > 1 && (w & 1) == 0) --w;
-    if (out_k) *out_k = k;
-    int D = cf.D > 0 ? cf.D : pi.D;
+    return {k, w};
+}
+
+static vector<Iso> run_layout_pass(vector<Read>& R, Cfg cf, int k, int w, double eps, int D,
+                                   vector<Read>* out_unclustered, Timer& tm) {
+    auto order = [&]() {
+        R.erase(std::remove_if(R.begin(), R.end(), [](const Read& r) { return r.size() < 100; }), R.end());
+        std::sort(R.begin(), R.end(), Read::before);
+    };
+    order();
+    if (R.empty()) return {};
+    double G = 0;
+    for (auto& r : R) G += r.size();
     cf.eps = eps;
     if (cf.verbose)
         fprintf(stderr, "[layout] reads=%zu bases=%.1fM k=%d w=%d eps=%.4f D=%d %.1fs\n", R.size(), G / 1e6, k, w, eps, D,
                 tm.s());
-    // For fixed k,w, a split only clips and perhaps reverses existing hits.
-    // Build one index, restore exactly the new rank order after each cut, then
-    // release both directions of the table before any locus is polished.
     auto seq = [&](size_t i) { return R[i].seq(); };
     SeedPlan plan(R.size(), cf.threads, k, w, seq);
     auto group = [&]<class Slot, class Pos>() {
@@ -2773,9 +2770,16 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
             ? group.template operator()<Slot, uint16_t>() : group.template operator()<Slot, uint32_t>();
     };
     auto L = plan.narrow() ? sized.template operator()<uint32_t>() : sized.template operator()<uint64_t>();
+    // Track reads that remained unclustered singletons at this (k, w) so a noisier
+    // subpopulation in a bimodal/multimodal library can be re-calibrated on its own divergence.
+    vector<uint8_t> clustered;
+    if (out_unclustered) {
+        clustered.assign(R.size(), 0);
+        for (const auto& loc : L)
+            for (uint32_t ri : loc.rid) clustered[ri] = 1;
+    }
     vector<LState> S(L.size());
     std::array<double, 8> st{};
-    // the sample's own deep loci teach the base-error and structural-noise rates
     Calib cal;
     cal.blk.eps_err = cal.skp.eps_err = cal.end.eps_err = cf.eps;
     cal.es = std::max(eps * 0.33, 1e-4);
@@ -2800,7 +2804,6 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
                     LState tmp_cal;
                     Builder(R, L[i], (int)i, cf, eps, D, cal, tmp_cal, s).run(&c);
                 } else {
-                    // Deterministic evenly-strided 1000-read sample for giant calibration loci (>1000 reads)
                     Locus sub;
                     sub.rid.reserve(1000);
                     sub.flip.reserve(1000);
@@ -2862,14 +2865,58 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
         if (!S[i].S.empty()) call_locus(S[i], D, cal, O[i]);
     vector<Iso> r;
     for (auto& v : O)
-        for (auto& x : v) {
-            r.push_back(std::move(x));
-        }
+        for (auto& x : v) r.push_back(std::move(x));
+    if (out_unclustered) {
+        out_unclustered->clear();
+        for (size_t i = 0; i < R.size(); ++i)
+            if (!clustered[i]) out_unclustered->push_back(std::move(R[i]));
+    }
     vector<LState>().swap(S);
     vector<Locus>().swap(L);
     vector<vector<Iso>>().swap(O);
     vector<Read>().swap(R);
-    consolidate(r, cf, D);
+    return r;
+}
+
+static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
+    Timer tm;
+    R.erase(std::remove_if(R.begin(), R.end(), [](const Read& r) { return r.size() < 100; }), R.end());
+    std::sort(R.begin(), R.end(), Read::before);
+    Pilot pi = pilot_error(R, cf.threads, cf.stranded);
+    double G = 0;
+    for (auto& r : R) G += r.size();
+    double eps = cf.eps > 0 ? cf.eps : pi.eps;
+    auto [k, w] = choose_seed_kw(eps, G, cf);
+    if (out_k) *out_k = k;
+    int D = cf.D > 0 ? cf.D : pi.D;
+    int D_max = D;
+    vector<Read> unclustered;
+    const bool allow_residual = (!cf.k && cf.eps <= 0.0 && k > 11);
+    vector<Iso> r = run_layout_pass(R, cf, k, w, eps, D, allow_residual ? &unclustered : nullptr, tm);
+    // Residual pass(es) on unclustered reads: if a noisier subpopulation (e.g., Q12-Q13 simplex reads
+    // mixed into a Q27+ HiFi/duplex library) was left unclustered at large k, calibrate (k2, w2, eps2)
+    // strictly on the unclustered subset and assemble whenever k2 < k. Uniform libraries exit immediately.
+    int prev_k = k;
+    while (allow_residual && prev_k > 11 && unclustered.size() >= 4) {
+        std::sort(unclustered.begin(), unclustered.end(), Read::before);
+        Pilot pi2 = pilot_error(unclustered, cf.threads, cf.stranded);
+        if (pi2.npairs < 4) break;
+        // Calibrate k2 against the full-library collision floor G so the residual pass
+        // activates strictly when pi2.eps is genuinely higher (bimodal/multimodal noise),
+        // never merely because |unclustered| < |R| on a uniform library.
+        auto [k2, w2] = choose_seed_kw(pi2.eps, G, cf);
+        if (k2 >= prev_k) break;
+        int D2 = cf.D > 0 ? cf.D : pi2.D;
+        D_max = std::max(D_max, D2);
+        vector<Read> next_unclustered;
+        vector<Iso> r2 = run_layout_pass(unclustered, cf, k2, w2, pi2.eps, D2,
+                                         k2 > 11 ? &next_unclustered : nullptr, tm);
+        for (auto& x : r2) r.push_back(std::move(x));
+        prev_k = k2;
+        unclustered.swap(next_unclustered);
+    }
+    vector<Read>().swap(unclustered);
+    consolidate(r, cf, D_max);
     if (cf.verbose) fprintf(stderr, "[layout] done %.1fs\n", tm.s());
     return r;
 }

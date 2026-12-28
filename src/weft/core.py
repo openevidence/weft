@@ -304,7 +304,8 @@ def local_channel_mdl_branch_test(
         llr = c_minor * math.log(c_minor / mu0) - (c_minor + r) * math.log((c_minor + r) / (mu0 + r))
     else:
         llr = c_minor * math.log(c_minor / mu0) - (c_minor - mu0)
-    penalty = 0.5 * math.log(c_parent + 1.0) + math.log(max(n_branches, 2)) + math.log(max(n_tests, 1))
+    n_eff = (c_parent / (1.0 + phi_disp * eps * c_parent)) if phi_disp > 1e-6 else c_parent
+    penalty = 0.5 * math.log(n_eff + 1.0) + math.log(max(n_branches, 2)) + math.log(max(n_tests, 1))
     delta = -llr + penalty
     return (delta < 0.0), delta
 

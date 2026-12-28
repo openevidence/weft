@@ -1,6 +1,7 @@
 // WEFT Paired-End De Novo Engine — Sequence graph, incremental simplifier, packed index, and streamed fragments.
 // Cleanly supports BOTH unstranded canonical double-cover AND native directed strandedness via EVEN/ODD dual vertices.
 #pragma once
+#include "weft_pe_span.hpp"
 #include "weft_pe_base.hpp"
 #include <deque>
 
@@ -1578,11 +1579,7 @@ static void link_holes(Graph& G, Fragments& fragments, const Cfg& cf) {
     int maxf = Hsz - 1;
     while (maxf > 0 && up < 0.001 * tot) up += H[(size_t)maxf--];
     const int maxf_link = std::max(maxf, cf.gapmax);
-    vector<double> S((size_t)Hsz + 1, 0.0), M((size_t)Hsz + 1, 0.0);
-    for (int z = Hsz - 1; z >= 0; --z) {
-        S[(size_t)z] = S[(size_t)z + 1] + H[(size_t)z];
-        M[(size_t)z] = M[(size_t)z + 1] + (double)z * H[(size_t)z];
-    }
+    SharedSpan model(H);
     auto tip = [&](u32 o, int d, u32& t, int& dist) {
         dist = d;
         t = o;
@@ -1629,7 +1626,7 @@ static void link_holes(Graph& G, Fragments& fragments, const Cfg& cf) {
     std::sort(A.begin(), A.end(), [](const L& x, const L& y) {
         return std::tie(x.u, x.v, x.known) < std::tie(y.u, y.v, y.known);
     });
-    struct Choice { u32 v = UINT32_MAX; int gap = 0; };
+    struct Choice { u32 v = UINT32_MAX; size_t first = 0, last = 0; };
     vector<Choice> link(2 * G.n());
     for (size_t i = 0; i < A.size();) {
         size_t end = i + 1;
@@ -1638,12 +1635,7 @@ static void link_holes(Graph& G, Fragments& fragments, const Cfg& cf) {
             size_t k = j + 1;
             while (k < end && A[k].v == A[j].v) ++k;
             if (k - j > (end - i) / 2) {
-                double g = 0.0;
-                for (size_t z = j; z < k; ++z) {
-                    int h = std::clamp(A[z].known, 0, Hsz - 1);
-                    g += S[(size_t)h] > 0.0 ? (M[(size_t)h] / S[(size_t)h] - A[z].known) : 0.0;
-                }
-                link[A[i].u] = {A[j].v, (int)std::lround(g / (double)(k - j))};
+                link[A[i].u] = {A[j].v,j,k};
                 break;
             }
             j = k;
@@ -1651,7 +1643,7 @@ static void link_holes(Graph& G, Fragments& fragments, const Cfg& cf) {
         i = end;
     }
     for (u32 u = 0; u < link.size(); ++u) {
-        const auto [v, gap] = link[u];
+        const auto [v, first, last] = link[u];
         if (v == UINT32_MAX || link[v ^ 1].v != (u ^ 1)) continue;
         if (G.stranded) {
             if ((u & 1) || (v & 1)) continue;
@@ -1659,13 +1651,8 @@ static void link_holes(Graph& G, Fragments& fragments, const Cfg& cf) {
             continue;
         }
         const string a = G.seq(u), b = G.seq(v);
-        const int sym_gap = G.stranded ? gap : (int)std::lround(0.5 * ((double)gap + (double)link[v ^ 1].gap));
-        int g = std::max(1, sym_gap - (K - 1));
-        for (int o = K - 1; o >= cf.ov; --o)
-            if ((int)a.size() >= o && (int)b.size() >= o && a.compare(a.size() - (size_t)o, (size_t)o, b, 0, (size_t)o) == 0) {
-                g = -o;
-                break;
-            }
+        const double rate=(G.cov[u>>1]+(double)G.cov[v>>1])/(2.0*std::max(1.0,cf.footprint));
+        const int g=model.estimate(a,b,A.begin()+(ptrdiff_t)first,A.begin()+(ptrdiff_t)last,rate);
         G.gap[((u64)u << 32) | v] = g;
         G.gap[((u64)(v ^ 1) << 32) | (u ^ 1)] = g;
         G.nx[u].push_back(v);
