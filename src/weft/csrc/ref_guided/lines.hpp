@@ -4,46 +4,76 @@
 
 namespace weft::rg {
 
+struct Partial {  // a transcript of the annotation of which the molecules show a part only, see Partly
+    int segment, strand, shown, introns;  // so many of so many introns
+    vector<Block> exon;                   // along the chromosome
+    float p;
+};
 struct Line {  // a transcript as it is written
-    int chrom, strand, gene;
+    int chrom, strand, segment, gene;
     Block first;                    // its first exon on the chromosome
     const Transcript* t = nullptr;  // or a gene without introns,
     const Alone* alone = nullptr;
-    vector<Block> own;  // or one with exons of its own, which cells connect
+    const Partial* part = nullptr;  // or one that is shown in part
+    vector<Block> own;              // or one with exons of its own, which cells connect
     float p, rate = 0, cov = 0;
+    bool spliced = true;  // no: all of a gene, before its introns are taken out
     explicit Line(const Transcript* t_)
-        : chrom(t_->home->chrom), strand(t_->home->strand), gene(t_->home->number), first(t_->exon(strand ? -1 : 0)),
-          t(t_), p(t_->p), rate(t_->rate), cov(t_->cov) {
+        : chrom(t_->home->chrom), strand(t_->home->strand), segment(t_->home->segment), gene(t_->home->number),
+          first(t_->exon(strand ? -1 : 0)), t(t_), p(t_->p) {
         if (strand) first = {-first.second, -first.first};
     }
-    Line(int c, const Alone& a, int gene_) : chrom(c), strand(a.strand), gene(gene_), first(a.lo, a.hi), alone(&a), p(a.p) {}
+    Line(const Segment& s, int segment_, const Alone& a)
+        : chrom(s.chrom), strand(a.strand), segment(segment_), gene(-1), first(a.lo, a.hi), alone(&a), p(a.p) {}
+    Line(const Segment& s, const Partial& a)
+        : chrom(s.chrom), strand(a.strand), segment(a.segment), gene(-1), first(a.exon[0]), part(&a), p(a.p) {}
     Line(const Line& like, vector<Block>&& exon, double p_, double rate_, double cov_)
-        : chrom(like.chrom), strand(like.strand), gene(like.gene), first(exon[0]), own(std::move(exon)), p(p_), rate(rate_),
-          cov(cov_) {}
-    vector<Block> exons() const { return t ? t->exons() : alone ? vector<Block>{first} : own; }
+        : chrom(like.chrom), strand(like.strand), segment(like.segment), gene(like.gene), first(exon[0]), own(std::move(exon)),
+          p(p_), rate(rate_), cov(cov_) {}
+    vector<Block> exons() const { return t ? t->exons() : alone ? vector<Block>{first} : part ? part->exon : own; }
 };
-// The genes without introns. One that overlaps an exon of another transcript is of the same gene
-static vector<Line> single(const Sample& S, const vector<Transcript*>& T, double least) {
-    std::map<pair<int, int>, vector<tuple<int, int, int>>> exon;  // by chromosome and strand: begin, end, gene
-    int longest = 0;
+// The genes without introns
+static vector<Line> single(const Sample& S, double least) {
     vector<Line> v;
     for (auto& s : S.segment)
         for (auto& g : s.alone)
-            if (g.p >= least && !g.known) exon[{s.chrom, g.strand}], v.emplace_back(s.chrom, g, -1 - (int)v.size());
-    for (auto* t : T) {
-        const auto e = exon.find({t->home->chrom, t->home->strand});
-        if (e == exon.end()) continue;
-        for (auto& b : t->exons())
-            e->second.push_back({b.first, b.second, t->home->number}), longest = std::max(longest, b.second - b.first);
-    }
-    for (auto& x : exon) std::sort(x.second.begin(), x.second.end());
-    for (auto& t : v) {
-        const auto& e = exon[{t.chrom, t.strand}];
-        for (auto x = std::lower_bound(e.begin(), e.end(), std::make_tuple(t.first.first - longest, 0, 0));
-             x != e.end() && std::get<0>(*x) < t.first.second; ++x)
-            if (std::get<1>(*x) > t.first.first) t.gene = std::get<2>(*x);
-    }
+            if (g.p >= least && !g.known) v.emplace_back(s, &s - &S.segment[0], g);
     return v;
+}
+// A transcript without a gene is of that of another one, if one of their exons overlap
+static void name(vector<Line>& v) {
+    vector<int> up(v.size());
+    std::iota(up.begin(), up.end(), 0);
+    auto root = [&](int x) {
+        while (up[x] != x) x = up[x] = up[up[x]];
+        return x;
+    };
+    std::map<pair<int, int>, vector<tuple<int, int, int>>> exon;  // by strand of a chromosome: begin, end, transcript
+    for (auto& t : v)
+        if (t.gene < 0) exon[{t.chrom, t.strand}];
+    for (size_t k = 0; k < v.size(); ++k) {
+        const auto e = exon.find({v[k].chrom, v[k].strand});
+        if (e == exon.end()) continue;
+        for (auto& b : v[k].exons()) e->second.push_back({b.first, b.second, (int)k});
+    }
+    for (auto& x : exon) {
+        std::sort(x.second.begin(), x.second.end());
+        int last = -1, end = INT32_MIN;
+        for (auto& [lo, hi, k] : x.second) {
+            if (lo < end) {
+                const int a = root(k), b = root(last);
+                if (a != b && v[a].gene < 0)
+                    up[a] = b;
+                else if (a != b && v[b].gene < 0)
+                    up[b] = a;
+            }
+            if (hi > end) end = hi, last = k;
+        }
+    }
+    for (size_t k = 0; k < v.size(); ++k) {
+        const int r = root(k);
+        if (v[k].gene < 0) v[k].gene = v[r].gene < 0 ? -1 - r : v[r].gene;
+    }
 }
 // By place, the chromosomes by name; and which transcript of which gene each is, from one on
 struct Lines {
@@ -107,6 +137,7 @@ static void write(const string& path, const string& sequences, const Sample& S, 
         string more = t.own.empty() ? "" : " cross_cell_phased \"true\"; phasing_certified \"true\"; unphased_bridges \"0\";";
         if (!known.transcript.empty()) more += " reference_id \"" + known.transcript + "\"; ref_gene_id \"" + known.gene + "\";";
         if (!known.symbol.empty()) more += " ref_gene_name \"" + known.symbol + "\";";
+        if (t.part) more += " introns_shown \"" + std::to_string(t.part->shown) + "/" + std::to_string(t.part->introns) + "\";";
         fprintf(f, "%s\tweft\ttranscript\t%d\t%d\t%d\t%c\t.\t%s cov \"%.3f\"; TPM \"%.3f\"; found_again \"%.4f\";%s\n", c,
                 exon[0].first + 1, exon.back().second, score, s, id.c_str(), t.cov,
                 all > 0 ? 1e6 * (t.rate / most) / all : 0.0, t.p, more.c_str());

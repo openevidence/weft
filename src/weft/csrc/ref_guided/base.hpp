@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -179,6 +180,25 @@ struct Sum {
     }
     operator double() const { return (double)v / (1LL << 40); }
 };
+struct Pool {  // neighbouring classes, from this one on
+    int from;
+    double n, all;
+};
+// n of all things of every class are so. Neighbours are put together until their share falls from one pool to the next: the
+// likeliest shares that never rise
+template <class At>
+static vector<Pool> falling(int classes, At at) {
+    vector<Pool> v;
+    for (int k = 0; k < classes; ++k) {
+        const pair<double, double> x = at(k);
+        v.push_back({k, x.first, x.second});
+        while (v.size() > 1 && v.end()[-2].n * v.back().all <= v.back().n * v.end()[-2].all) {
+            const Pool p = v.back();
+            v.pop_back(), v.back().n += p.n, v.back().all += p.all;
+        }
+    }
+    return v;
+}
 typedef pair<int, int> Block;  // [start, end) on the chromosome
 // sorts things by their key, which is not below a known one
 template <class T>

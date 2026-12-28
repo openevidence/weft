@@ -17,9 +17,21 @@ struct Cfg {
 struct Trust {  // probability that an intron of the reads is real
     int left, right;
     float real, reads;
-    float blind = 0;   // the same probability if no annotation were given
-    bool own = false;  // its gene has splice sites of its own, see Slips
+    float blind = 0;    // the same probability if no annotation were given
+    bool own = false;   // its gene has splice sites of its own, see Slips
+    float lasting = 1;  // what is left of both because it could come from genomic DNA
     bool operator<(const Trust& o) const { return std::tie(left, right) < std::tie(o.left, o.right); }
+};
+
+// Which share of what looks like a transcript must be one, though genomic DNA may look the same, by how many molecules lie
+// there: see Slips. In a sample of genomic DNA none must be
+struct Lasting {
+    static constexpr int EXACT = 32, STEPS = 8, N = 256;  // classes: every number up to 32, then eight for each doubling
+    array<float, N> share;
+    Lasting() { share.fill(1); }
+    static int level(double n) { return n < EXACT ? n : std::min(N - 1, EXACT + (int)(STEPS * std::log2(n / EXACT))); }
+    static double from(int k) { return k < EXACT ? k : EXACT * std::exp2((k - EXACT) / (double)STEPS); }  // its least number
+    double operator()(double n) const { return share[level(n)]; }
 };
 
 struct Alone {  // a gene without introns
@@ -35,6 +47,7 @@ struct Alone {  // a gene without introns
 struct Segment {
     int chrom, from, to;
     vector<Coded> part;
+    vector<Coded> other;  // alignments besides the first ones of reads, only to divide these among their places
     size_t different = 0;
     vector<Trust> trust[2];  // its introns, by strand
     vector<Alone> alone;
@@ -42,23 +55,27 @@ struct Segment {
 
 // The molecules of a segment, a few at a time, as often as they are needed
 class Source {
-    static constexpr size_t MUCH = 1 << 22;  // bytes: more are read from the file every time
-    const Segment& G;
+    static constexpr size_t FEW = 1 << 20, MUCH = 1 << 22;  // bytes: more are opened, or read from the file, every time
+    const vector<Coded>& part;
     Molecules M;
+    bool opened = false;
     vector<vector<u8>> room;
     vector<const u8*> here;
 
   public:
-    explicit Source(const Segment& g, bool owned = false)
-        : G(g), M(owned), room(g.part.size()), here(g.part.size(), nullptr) {
+    explicit Source(const Segment& g, bool owned = false) : Source(g.part, owned) {}
+    explicit Source(const vector<Coded>& p, bool owned = false)
+        : part(p), M(owned), room(p.size()), here(p.size(), nullptr) {
         size_t all = 0;
-        for (auto& x : G.part) all += x.bytes();
-        for (size_t k = 0; all <= MUCH && k < here.size(); ++k) here[k] = G.part[k].all(room[k]);
+        for (auto& x : part) all += x.bytes();
+        opened = all <= FEW;
+        for (size_t k = 0; all <= MUCH && k < here.size(); ++k) opened ? part[k].open(M) : void(here[k] = part[k].all(room[k]));
     }
     template <class Fn>
     void each(Fn fn) {
-        for (size_t k = 0; k < here.size(); ++k)
-            for (Coded::Reader r(G.part[k], here[k]); r.next(M);)
+        for (size_t i = 0; opened && i < M.size(); ++i) fn((const Molecules&)M, i);
+        for (size_t k = 0; !opened && k < here.size(); ++k)
+            for (Coded::Reader r(part[k], here[k]); r.next(M);)
                 for (size_t i = 0; i < M.size(); ++i) fn((const Molecules&)M, i);
     }
 };
@@ -102,18 +119,20 @@ struct Sample {
     std::unordered_map<string, int> number;  // of the chromosomes, by name
     vector<int> size;                        // and their sizes
     Genome G;
-    vector<vector<Coded>> read;  // by chromosome, before their introns are judged
+    vector<vector<Coded>> read;   // by chromosome, before their introns are judged
+    vector<vector<Coded>> other;  // other alignments of reads than the first ones
     vector<Segment> segment;     // and after that
     std::unique_ptr<Cells> cells;           // if they are of interest
     Guide guide;                            // an annotation, if one is given
     bool strandless = false;                // nothing tells the strand of the transcripts: all are written without one
-    double length = 200;         // mean length of a molecule, as far as it is seen
+    double piece = 200;          // mean length of a molecule that is no whole one, as far as it is seen
     double fragment = 200;       // the same for pairs and short reads
     double longest = 600;        // 99.5% of these are shorter
     double wrong = 0.01;         // share of the aligned bases that differ from the genome
     double whole = 0;            // mean length of the reads that show a whole molecule
     double wholes = 0;           // how many of these there are for one fragment per place on their transcripts
-    double lasting = 1;          // share of the introns that look real that must be real, see Slips: none in genomic DNA
+    double listed = 0;           // share of the other places of reads that is in the files
+    Lasting lasting;
     size_t raw_introns = 0, kept_introns = 0;  // observed distinct spliced junctions and surviving real ones
     vector<double> lengths;      // how often pairs and short reads have each length
     vector<double>
@@ -131,7 +150,7 @@ static vector<int> chromosomes(const Bam& B, const string& path, Sample& S) {
         const auto x = S.number.emplace(B.chrom[c], (int)S.chrom.size());
         const int k = x.first->second;
         if (x.second)
-            S.chrom.push_back(B.chrom[c]), S.size.push_back(B.size[c]), S.read.push_back({});
+            S.chrom.push_back(B.chrom[c]), S.size.push_back(B.size[c]), S.read.push_back({}), S.other.push_back({});
         else if (S.size[k] != B.size[c])
             fail("chromosome " + B.chrom[c] + " has another length in " + path);
         number.push_back(k);
@@ -156,10 +175,10 @@ static vector<array<int, 3>> islands(const Molecules& M, bool owners = false) {
         v.push_back({M[i][0].first, M[i][M.blocks(i) - 1].second, owners ? (int)(M.whose[i + 1] - M.whose[i]) : 1});
     return joined(v);
 }
-// The molecules of a file come in small pieces that overlap. From here on they lie by position, those that are alike
-// once; and the library tells the strand of those that do not tell it themselves
-static constexpr int FORWARD = 2;  // a library in which nothing tells the strand: all are taken as they lie
-static void gather(vector<vector<Coded>>& v, const int* library, bool owned, int th) {
+// The molecules of a file come in small pieces that overlap. They are handed on by position, so many at a time, each time
+// with the chromosome and a number that grows along it; and are gone then
+template <class Fn>
+static void gather(vector<vector<Coded>>& v, bool owned, int th, Fn fn) {
     struct Job {
         int chrom, from, to;  // molecules that begin there
         vector<int> piece;
@@ -172,12 +191,13 @@ static void gather(vector<vector<Coded>>& v, const int* library, bool owned, int
         std::stable_sort(p.begin(), p.end(), [](const Coded& a, const Coded& b) { return a.from < b.from; });
         first.push_back(job.size());
         if (p.empty()) continue;
-        // As many molecules for each job, if those of a piece begin anywhere between its first and its last
-        vector<pair<i64, double>> change;
-        for (auto& x : p) {
-            const double rate = (double)x.different / ((i64)x.last - x.from + 1);
-            change.push_back({x.from, rate}), change.push_back({(i64)x.last + 1, -rate});
-        }
+        // As many molecules for each job, by the places where they begin
+        vector<pair<int, float>> change;
+        for (auto& x : p)
+            x.starts([&](int a, int b, int many) {
+                const float rate = many / ((float)b - a + 1);
+                change.push_back({a, rate}), change.push_back({b + 1, -rate});
+            });
         std::sort(change.begin(), change.end());
         job.push_back({(int)c, INT32_MIN, INT32_MAX, {}});
         double rate = 0, n = 0;
@@ -198,7 +218,6 @@ static void gather(vector<vector<Coded>>& v, const int* library, bool owned, int
             for (size_t z = j; z < job.size() && job[z].from <= p[k].last; ++z) job[z].piece.push_back(k), ++uses[c][k];
         }
     }
-    vector<Coded> out(job.size());
     each_of(job.size(), th, [&](size_t j) {
         const Job& x = job[j];
         Molecules M(owned);
@@ -209,39 +228,47 @@ static void gather(vector<vector<Coded>>& v, const int* library, bool owned, int
             left = --uses[x.chrom][k];
             if (!left) v[x.chrom][k] = Coded();
         }
-        if (library)
-            for (u16& i : M.info) {
-                const int l = library[i >> 7 & 1];
-                if ((i & 3) > 1) i = (i & ~3) | (l == FORWARD ? 0 : l ? (i & 1) ^ (l < 0) : 2);
-                i &= ~128;
-            }
-        out[j] = Coded(M);
+        fn(x.chrom, (int)j, (const Molecules&)M);
     });
-    first.push_back(job.size());
-    for (size_t c = 0; c < v.size(); ++c) {
-        v[c].clear();
-        for (size_t j = first[c]; j < first[c + 1]; ++j)
-            if (out[j].different) v[c].push_back(std::move(out[j]));
-    }
+    for (auto& x : v) x.clear();
+}
+// From here on they lie by position, those that are alike once
+static void gather(vector<vector<Coded>>& v, bool owned, int th) {
+    vector<tuple<int, int, Coded>> out;
+    gather(v, owned, th, [&](int c, int k, const Molecules& M) {
+        if (!M.size()) return;
+        Coded x(M);
+#pragma omp critical(gather)
+        out.emplace_back(c, k, std::move(x));
+    });
+    std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return std::tie(std::get<0>(a), std::get<1>(a)) < std::tie(std::get<0>(b), std::get<1>(b)); });
+    for (auto& x : out) v[std::get<0>(x)].push_back(std::move(std::get<2>(x)));
 }
 
 // One file. The reads of a library tell the strand of their transcript, by their direction, or do not: this is learned
 // from the spliced ones, for pairs and for single reads.
-static void read_file(const string& path, const Cfg& cf, Sample& S, Reads::Count& all) {
+static void read_file(const string& path, int file, const Cfg& cf, Sample& S, Reads::Count& all) {
     vector<int> number;
     Reads::Count C;
     vector<vector<Coded>> v;
     {
         Bam B(path, cf.th);
         number = chromosomes(B, path, S);
-        v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th).all(B, C);
+        v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th, file).all(B, C);
+    }
+    // An instrument that reads whole molecules reads short and broken ones, too: if most single reads are longer than
+    // those of other instruments, each of them is a molecule
+    Library library;
+    library.molecules = 2 * C.whole > C.single;
+    if (library.molecules) {
+        C.whole = C.single, C.whole_bases = C.bases;
+        if (!C.pairs) std::fill(C.length.begin(), C.length.end(), 0);
     }
     all.add(C);
     const double spliced = C.spliced[0] + C.spliced[1];
-    int library[2];  // 1: the read, or the first of a pair, has the direction of the transcript, -1: the opposite one
     for (int k : {0, 1}) {
         const double share = C.spliced[k] > 0 ? C.same[k] / C.spliced[k] : 0.5;
-        library[k] = cf.stranded ? (cf.stranded == 1) - (cf.stranded == 2) : share > 0.9 ? 1 : share < 0.1 ? -1 : 0;
+        library.strand[k] = cf.stranded ? (cf.stranded == 1) - (cf.stranded == 2) : share > 0.9 ? 1 : share < 0.1 ? -1 : 0;
         if (C.spliced[k] > 0)
             LOG("%.0f spliced %s, %.1f%% in the direction of the transcript", C.spliced[k],
                 k ? "single reads" : "reads of pairs", 100 * share);
@@ -249,12 +276,15 @@ static void read_file(const string& path, const Cfg& cf, Sample& S, Reads::Count
     if (C.silent > spliced) {
         LOG("%.0f of %.0f spliced alignments have no strand: neither a tag (XS or ts) nor the usual splice sites",
             C.silent, C.silent + spliced);
-        if (S.G.empty() && (!cf.stranded || cf.stranded == 3)) library[0] = library[1] = FORWARD, S.strandless = true;
+        if (S.G.empty() && (!cf.stranded || cf.stranded == 3)) library.strand[0] = library.strand[1] = Library::FORWARD, S.strandless = true;
     }
     LOG("%zu alignments, %zu used", C.records, C.used);
-    gather(v, library, cf.cells, cf.th);
-    for (size_t c = 0; c < v.size(); ++c)
-        for (auto& x : v[c]) S.read[number[c]].push_back(std::move(x));
+    for (auto& p : v)
+        for (auto& x : p) x.library = library;
+    for (size_t c = 0; c < number.size(); ++c) std::move(v[c + number.size()].begin(), v[c + number.size()].end(), std::back_inserter(S.other[number[c]]));
+    v.resize(number.size());
+    gather(v, cf.cells, cf.th);
+    for (size_t c = 0; c < number.size(); ++c) std::move(v[c].begin(), v[c].end(), std::back_inserter(S.read[number[c]]));
 }
 
 static Sample read_sample(const vector<string>& paths, const string& genome, const string& guide, const Cfg& cf) {
@@ -270,8 +300,8 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
                 fail("chromosome " + S.chrom[c] + " has another length in the genome");
     }
     if (!guide.empty()) S.guide.read(guide, S.number, S.chrom.size());
-    for (auto& p : paths) read_file(p, cf, S, C);
-    if (paths.size() > 1) gather(S.read, nullptr, cf.cells, cf.th);
+    for (size_t k = 0; k < paths.size(); ++k) read_file(paths[k], k, cf, S, C);
+    if (paths.size() > 1) gather(S.read, cf.cells, cf.th);
     const auto& l = C.length;
     const double shown = std::accumulate(l.begin(), l.end(), 0.0);
     if (shown > 0) {
@@ -284,9 +314,10 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
     }
     S.lengths = l;
     for (double& x : S.lengths) x /= std::max(1.0, shown);
-    if (C.pairs + C.single) S.length = (C.pairs * S.fragment + C.bases) / (C.pairs + C.single);
+    if (C.pairs + C.single > C.whole) S.piece = (C.pairs * S.fragment + C.bases - C.whole_bases) / (C.pairs + C.single - C.whole);
     if (C.whole) S.whole = C.whole_bases / C.whole;
     S.wrong = std::min(0.25, C.wrong / C.aligned);
+    if (C.elsewhere[0] > 0) S.listed = std::min(1.0, C.elsewhere[1] / C.elsewhere[0]);
     S.places_.assign(LONG + 1, 0);
     double shorter = 0, sum = 0;
     for (int i = 0; i <= LONG; ++i) {
@@ -298,7 +329,8 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
     size_t f = 0, bytes = 0;
     for (auto& v : S.read)
         for (auto& x : v) f += x.different, bytes += x.bytes();
-    LOG("%zu different molecules, %zu pairs of which %zu overlap; mean length %.0f", f, C.pairs, C.joined, S.length);
+    LOG("%zu different molecules, %zu pairs of which %zu overlap; mean length %.0f", f, C.pairs, C.joined,
+        (C.pairs * S.fragment + C.bases) / std::max<double>(1, C.pairs + C.single));
     return S;
 }
 

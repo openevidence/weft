@@ -28,7 +28,7 @@ class Frames {
         }
     }
     typedef array<Short, N> Known;
-    static Known look(const Genome& G, const Transcript& t) {
+    static Known look(const Genome& G, Transcript& t) {
         string s;
         int last = 0;  // the bases up to the last intron
         for (int i = 0; i < t.runs; ++i) {
@@ -43,6 +43,11 @@ class Frames {
         x[STOP] = last - (at + n);  // beyond 50 bases the transcript decays
         x[OPEN] = open;
         x[LEAD] = at;
+        // In a sequence of the same bases in any order, as many frames of this length are expected
+        double b[5] = {0, 0, 0, 0, 0};
+        for (char c : s) b[(int)c] += 1.0 / s.size();
+        const double stop = b[3] * b[0] * (b[0] + 2 * b[2]), begins = at < 3 ? 3 : s.size() * b[0] * b[3] * b[2];
+        t.frame = std::max(0.0, -(std::log2(begins) + n / 3 * std::log2(1 - stop)));
         return x;
     }
 

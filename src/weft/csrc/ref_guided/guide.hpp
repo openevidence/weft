@@ -204,7 +204,7 @@ class Guide {
             vector<Block> in;
             int hi = e[0].second;
             for (size_t k = 0; k + 1 < e.size(); ++k) {
-                if (e[k + 1].first > hi) in.push_back({hi, e[k + 1].first});
+                if (e[k + 1].first >= hi + Molecules::INTRON) in.push_back({hi, e[k + 1].first});
                 hi = std::max(hi, e[k + 1].second);
             }
             all[x.first.first][std::move(in)].push_back({{e[0].first, hi}, x.second.called});

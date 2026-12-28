@@ -346,7 +346,7 @@ class Umis {
             before += x.reads;
         }
         S.read = std::move(out);
-        gather(S.read, nullptr, true, th);
+        gather(S.read, true, th);
         LOG("%zu groups of equal reads are %zu molecules by their UMIs", before, after);
     }
 };

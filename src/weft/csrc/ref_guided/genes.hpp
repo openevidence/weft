@@ -78,17 +78,18 @@ struct Transcript {
     Evidence x;
     int run = 0, runs = 0;                 // its exons as runs of stretches: the first one among those of its gene
     int lo = 0, hi = 0;                    // where it begins and ends, in the direction of transcription
+    int said[2] = {0, 0};                  // where it is reported to do so
     float depth = 0;                       // mean over its introns of the molecules that agree with it all along
     float length = 0, rate = 0, cov = 0;   // molecules of it in the sample, relative to others; mean depth
     float real = 1;                        // probability that all its introns are real, and the ends at which it was cut
     float kept = 0;                        // an intron that it keeps, or in which it begins or ends: spliced molecules for one that is not
-    float whole = 0, full = 0;             // whole molecules that it gets, and those that have all its introns
-    float others[2] = {0, 0};              // if there are none: those that go as far, but over other introns, and all of these
+    int keep = 0, keeps = 0;               // all of these: the first one among those of its gene
+    float whole = 0, full = 0;             // whole molecules that it gets, and all those that have all its introns
     float p = 0;                           // probability that another sample shows it
     float blind = 1;                       // the same if the annotation did not hold it; before that, what of `real` is left then
     bool begins = false, stops = false;    // where whole molecules begin, or end, while others pass
-    bool reported = false;
     bool foreign = false;                  // its gene is one of its own kind, see Trust
+    float frame = 0;                       // how surprising its longest reading frame would be in any other sequence, in bits
     bool helped = false;                   // without the annotation one of its introns would be taken for a mistake
     bool told = false;                     // only the annotation suggests it, not the molecules by themselves; then
     float shown = 1;                       // the probability that they show it nevertheless
@@ -197,18 +198,6 @@ class Division {
     }
 };
 
-struct Yield {  // what some transcripts get
-    double whole = 0, fragments = 0, rate = 0, places = 0;
-    void operator+=(const Yield& o) { whole += o.whole, fragments += o.fragments, rate += o.rate, places += o.places; }
-};
-// The rate and the depth of a transcript that gets so many fragments and whole molecules
-static Yield share(const Sample& S, double length, const double* n, double place, double whole, float& rate, float& cov) {
-    const double places = S.places(length);
-    rate = (n[0] + n[1]) / (place * places + whole);
-    cov = (n[0] * S.fragment + n[1] * std::min(length, S.whole)) / length;
-    return {n[1], n[0], rate, rate * places};
-}
-
 class Gene {
   public:
     struct Spliced {         // an intron
@@ -217,61 +206,23 @@ class Gene {
         float sure;          // probability that so many molecules are no mistakes, if nothing else is known
         bool told = false;   // by a transcript of the reported set
     };
-    int chrom = 0, strand = 0, number = 0;
-    double unfinished[2] = {0, 0};  // molecules that keep an intron for one that is spliced: sum over the ends of the
-                                    // main introns, and their number
-    vector<Block> node;             // its stretches in order, in the direction of transcription
-    vector<Block> run;              // runs of them that are exons, first and last, of one transcript after the other
-    vector<Spliced> spliced;        // by the stretches beside them
+    int chrom = 0, strand = 0, segment = 0, number = 0;
+    struct Kept {     // an intron that a transcript keeps, or in which it begins or ends
+        float times;  // molecules that are spliced there for one that is not
+        float share;  // of the molecules at both its sites keeps it, if it is a main one; -1 if not
+    };
+    vector<float> keep;       // these shares of all main introns
+    vector<Kept> kept;        // of one transcript after the other
+    vector<Block> node;       // its stretches in order, in the direction of transcription
+    vector<Block> run;        // runs of them that are exons, first and last, of one transcript after the other
+    vector<Spliced> spliced;  // by the stretches beside them
     vector<Transcript> T;
-    vector<array<float, 2>> inside, breaks;  // molecules within a stretch; see Division
-
-    void keep(const Paths& Q) {
-        for (size_t f = 0; f < Q.size(); ++f) {
-            Coded::number(path, Q.length(f));
-            for (int i = 0, before = 0; i < Q.length(f); before = Q[f][i++]) Coded::number(path, Q[f][i] - before);
-            for (float x : Q.share[f]) Coded::number(path, coded(x));
-        }
-        path.shrink_to_fit();
-    }
     template <class Fn>
     void introns(const Transcript& t, Fn fn) {
         for (int k = t.run; k + 1 < t.run + t.runs; ++k)
             fn(*std::lower_bound(spliced.begin(), spliced.end(), Block(run[k].second, run[k + 1].first),
                                  [](const Spliced& a, const Block& b) { return Block(a.from, a.to) < b; }));
     }
-    // The molecules are divided among the reported transcripts. One that gets none of them is no longer reported, unless
-    // the annotation holds it: that others explain its molecules as well is known by then
-    Yield share(const Sample& S, double place, double whole) {
-        Division D(node.size(), breaks);
-        vector<Transcript*> R;
-        for (auto& t : T)
-            if (t.reported) R.push_back(&t), D.add(&run[t.run], t.runs, t.begins, t.stops, S.places(t.length));
-        if (R.empty()) return {};
-        vector<int> q;
-        for (const u8 *p = path.data(), *end = p + path.size(); p < end;) {
-            q.resize(Coded::number(p));
-            for (int i = 0, before = 0; i < (int)q.size(); before = q[i++]) q[i] = before + Coded::number(p);
-            const double fragments = molecules(Coded::number(p)), wholes = molecules(Coded::number(p));
-            D.count(q.data(), q.size(), fragments, wholes);
-        }
-        for (int i = 0; i < (int)node.size(); ++i)
-            if (inside[i][0] + inside[i][1] > 0) D.count(&i, 1, inside[i][0], inside[i][1]);
-        D.solve(place, whole, 1000);
-        Yield all;
-        for (size_t r = 0; r < R.size(); ++r) {
-            const double n[2] = {D.part[0][r], D.part[1][r]};
-            all += rg::share(S, R[r]->length, n, place, whole, R[r]->rate, R[r]->cov);
-            R[r]->reported = R[r]->known() || n[0] + n[1] >= SOME;
-        }
-        return all;
-    }
-
-  private:
-    // numbers of molecules: as they are if they have no fractions, and these to one part in 64
-    static u64 coded(float x) { return x == std::floor(x) ? 2 * std::llrint(x) : 2 * std::llrint(64 * x) + 1; }
-    static double molecules(u64 x) { return x & 1 ? (x >> 1) / 64.0 : x >> 1; }
-    vector<u8> path;  // different paths of molecules, coded as differences, with the numbers of fragments and whole ones
 };
 inline Block Transcript::exon(int k) const {
     if (k < 0) k += runs;
@@ -285,6 +236,11 @@ inline vector<Block> Transcript::exons() const {
         v[home->strand ? runs - 1 - k : k] = home->strand ? Block(-b.second, -b.first) : b;
     }
     return v;
+}
+static vector<Block> introns(const Transcript& t) {  // in the direction of transcription
+    vector<Block> in(t.runs - 1);
+    for (int k = 0; k + 1 < t.runs; ++k) in[k] = {t.exon(k).second, t.exon(k + 1).first};
+    return in;
 }
 
 }  // namespace weft::rg

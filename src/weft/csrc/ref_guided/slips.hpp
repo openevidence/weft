@@ -95,7 +95,9 @@ class Slips {
         float taught = 0;              // how much it, and those with the same bases, told about these and about lengths
         float doubt5 = 1, doubt3 = 1;  // of its sites: that of a stronger, real intron is real
         float astray = 0;              // doubt that the stronger one beside it is real
+        float odds = 9;                // log odds that it is real by all that is known without an annotation
         float real = 1, blind = 1;     // probability that it is real; the same if the annotation did not hold it
+        float lasting = 1;             // see Lasting
         Kinds::Counts kinds{};  // of its reads, by the right bases beside it
         u8 alike = 0;           // see Likeness
         u8 group = 3 * BINS;
@@ -104,6 +106,7 @@ class Slips {
         bool main = false;   // most molecules use it where it lies
         bool guided = false;  // it is in the annotation that was given
         bool own = false;     // it is of a gene whose introns have sites of their own
+        void says(double x) { odds = x, real = 1 / (1 + std::exp(-x)); }
     };
     typedef vector<Junction> Table;
     struct Laws {
@@ -194,7 +197,7 @@ class Slips {
     Kinds clean;  // the law of the former, but for a share of the main introns whose reads look like the latter
     double unlike = Laws::ODD;
     Kinds noise;  // the law for mistakes, as learned in the end
-    double copies = 0;  // introns of genes that were copied without them, see lasting
+    array<double, Lasting::N> bases{};  // covered ones, by how many molecules lie there
     array<double, 3> doubt{1, 1, 1};  // shares of all molecules, by the doubt of their place
     bool genome = false;
     double once[3] = {};  // number of real introns that are seen once and have no stronger one beside
@@ -226,9 +229,10 @@ class Slips {
             if (M.strand(i) < 2)
                 introns(M, i, [&](u32 b) {
                     const u8 r = M.right[b];
+                    if (r == Molecules::MUTE) return;
                     const bool told = r != Molecules::UNTOLD, moved = told && r & Molecules::MOVED;
                     v[M.strand(i)].push_back({M.block[b].second, M.block[b + 1].first,
-                                              told ? r % Molecules::MOVED + M.doubt(i) * Kinds::ONE : -1, M.copies[i],
+                                              told ? r % Molecules::MOVED - 1 + M.doubt(i) * Kinds::ONE : -1, M.copies[i],
                                               moved ? M.copies[i] : 0});
                 });
         for (int s : {0, 1}) together(v[s]);
@@ -406,12 +410,15 @@ class Slips {
             }
         }
     };
-    // Bases that molecules cover, and those that enough of them cover to show a main intron; the latter lie in `deep`
-    static array<double, 2> covered(const Sample& S, int threads, vector<vector<Block>>& deep) {
-        vector<array<i64, 2>> n(S.read.size(), {0, 0});
-        deep.assign(n.size(), {});
-        each_of(n.size(), threads, [&](size_t c) {
+    // Bases by how many molecules cover them; those that enough of them cover to show a main intron lie in `deep`. Returns
+    // the number of the latter
+    double covered(const Sample& S, int threads, vector<vector<Block>>& deep) {
+        vector<array<double, Lasting::N>> n(threads);
+        for (auto& x : n) x.fill(0);
+        deep.assign(S.read.size(), {});
+        each_of(S.read.size(), threads, [&](size_t c) {
             All all{S.read[c]};
+            auto& mine = n[omp_get_thread_num()];
             i64 depth = 0;
             int since = 0;
             Sweep::over(
@@ -420,18 +427,17 @@ class Slips {
                     for (int k = 0; k < M.blocks(i); ++k) W.add(M[i][k].first, M[i][k].second, M.copies[i]);
                 },
                 [&](int x, int in, int out) {
-                    if (depth) n[c][0] += x - since;
+                    if (depth) mine[Lasting::level(depth)] += x - since;
                     if (depth >= DEEP && x > since) {
-                        n[c][1] += x - since;
                         if (deep[c].empty() || deep[c].back().second < since) deep[c].push_back({since, x});
                         deep[c].back().second = x;
                     }
                     depth += in - out, since = x;
                 });
         });
-        array<double, 2> all{0, 0};
-        for (auto& x : n) all[0] += x[0], all[1] += x[1];
-        return all;
+        for (auto& x : n)
+            for (int k = 0; k < Lasting::N; ++k) bases[k] += x[k];
+        return std::accumulate(bases.begin() + Lasting::level(DEEP), bases.end(), 0.0);
     }
     // Real introns by the right bases of their reads, as the main ones have them. A few of these can have a wrong base
     // next to them in every read, where the sample differs from the genome
@@ -563,9 +569,10 @@ class Slips {
         double places = 0;
         for (auto* x : M) places += std::log(x->right - x->left) / M.size();
         both.expect(mainly.anywhere());
+        mainly.expect(places), mainly.weigh();
+        for (size_t i = 0; i < M.size(); ++i) like[i].like5 = mainly.five_(M[i]->sites, 0), like[i].like3 = mainly.three_(M[i]->sites, 0);
         vector<vector<Block>> deep;
-        const auto bases = covered(S, threads, deep);
-        both.count(like, bases[1]), copies = bases[0] / COPY;
+        both.count(like, covered(S, threads, deep));
         for (int round = 0; round < 1000; ++round) {
             mainly.expect(places);
             for (size_t i = 0; i < M.size(); ++i) mainly.add(M[i]->sites, both.show * like[i].weight * real[i]);
@@ -622,7 +629,7 @@ class Slips {
         float ends, at5, at3, far;  // the same for its pairs of bases and how alike its ends are, its sites, its length
         float two5, two3;           // of the sites: their pairs of bases
         float doubt5, doubt3, stretch, astray;  // how much its sites and its length count, see Junction
-        float real = 0;
+        float odds = 0;                         // log odds that it is real
         int pair;
         u8 five, three, length, alike;
         bool known, told, once, own;
@@ -723,7 +730,7 @@ class Slips {
                                  x.doubt3 * (x.two3 + (x.own ? 0 : x.at3)) + x.stretch * x.far,
                          A = p * r * std::exp(std::min(300.0, right - wrong)), B = (1 - p) * m, all = A + B, y = A / all,
                          w = B / all;
-            x.real = y;
+            x.odds = std::min(300.0, std::max(-300.0, std::log(p) - std::log(1 - p) + std::log(r) - std::log(m) + right - wrong));
             S.all += std::log(all) + top + wrong;
             if (!lone) S.all += G.pair[x.pair].all;
             found[2 * (x.pair - first)] += y, found[2 * (x.pair - first) + 1] += w;
@@ -928,13 +935,13 @@ class Slips {
                 for (int i : order[t]) {
                     auto& x = T[t][i];
                     auto wrong = [&](int j) {
-                        return j < 0 ? 1 : 1 - T[t][j].real;
+                        return j < 0 ? 1.0 : 1 / (1 + std::exp((double)T[t][j].odds));
                     };
                     const double a = wrong(x.top5), b = wrong(x.top3), c = x.parent < 0 ? 0 : wrong(x.parent);
                     changed += ((a < 0.5) != (x.doubt5 < 0.5)) + ((b < 0.5) != (x.doubt3 < 0.5)) +
                                ((c < 0.5) != (x.astray < 0.5));
                     x.doubt5 = a, x.doubt3 = b, x.astray = c;
-                    if (x.parent < 0 && x.top5 >= 0 && x.top3 >= 0) x.real = (1 - a) * (1 - b);
+                    if (x.parent < 0 && x.top5 >= 0 && x.top3 >= 0) x.says(std::max(-300.0, std::log1p(-a) + std::log1p(-b) - std::log(a + b - a * b)));
                 }
             return changed;
         };
@@ -949,7 +956,7 @@ class Slips {
             const double ld = worth(d);
             rounds += 3;
             L = ld >= la ? d : c;
-            each([](Case& c) { c.x->real = c.real; });
+            each([](Case& c) { c.x->says(c.odds); });
             const size_t last = changed;
             if (genome) changed = doubt();
             if (std::abs(la - before) < 1 && changed >= last) break;
@@ -960,7 +967,7 @@ class Slips {
             for (int k = 0; k < Likeness::ALIKE; ++k) repeats[k] = alike[k] > 0 ? L.alike[1][k] / alike[k] : 1.0;
         noise = L.chance, noise.prepare();
         step(G, L, threads);
-        each([](Case& c) { c.x->real = c.real; });
+        each([](Case& c) { c.x->says(c.odds); });
         return rounds + 1;
     }
     // What is known about an intron, if an annotation teaches which ones are real
@@ -971,8 +978,7 @@ class Slips {
     Look::Known look(const Junction& x) const {
         Look::Known k;
         k.fill(0);
-        const double p = std::min(1 - 1e-4, std::max(1e-4, (double)x.real));
-        k[Look::ODDS] = std::log(p / (1 - p)), k[Look::MANY] = std::log(x.all), k[Look::RATIO] = x.v;
+        k[Look::ODDS] = x.odds, k[Look::MANY] = std::log(x.all), k[Look::RATIO] = x.v;
         k[Look::GROUP] = x.group, k[Look::LENGTH] = std::log(x.right - x.left), k[Look::MAIN] = x.main;
         k[Look::DOUBT5] = x.doubt5, k[Look::DOUBT3] = x.doubt3, k[Look::ASTRAY] = x.astray;
         if (x.known)
@@ -989,15 +995,48 @@ class Slips {
         k[Look::RIGHT] = right / all, k[Look::NONE] = none / all, k[Look::ALL] = most / all, k[Look::SURE] = sure / all;
         return k;
     }
+    // For each of these introns: does one with more reads overlap it?
+    static vector<u8> weaker(const Table& t) {
+        const int n = t.size();
+        vector<int> left, right, by(n), from(n + 1), to(n + 1);  // the last two: how many begin, and end, there; Fenwick trees
+        for (auto& x : t) left.push_back(x.left), right.push_back(x.right);
+        std::sort(left.begin(), left.end()), std::sort(right.begin(), right.end());
+        auto before = [](const vector<int>& v, int x) { return int(std::lower_bound(v.begin(), v.end(), x) - v.begin()); };
+        auto add = [&](vector<int>& f, int i) {
+            for (++i; i <= n; i += i & -i) ++f[i];
+        };
+        auto count = [](const vector<int>& f, int i) {  // of the first ones
+            int s = 0;
+            for (; i > 0; i -= i & -i) s += f[i];
+            return s;
+        };
+        auto reads = [&](int i) { return t[i].all - t[i].moved; };  // without those that an annotation put there
+        std::iota(by.begin(), by.end(), 0);
+        std::sort(by.begin(), by.end(), [&](int a, int b) { return reads(a) > reads(b); });
+        vector<u8> v(n);
+        for (int a = 0, b = 0; a < n; a = b) {
+            for (; b < n && reads(by[b]) == reads(by[a]); ++b) {
+                auto& x = t[by[b]];
+                v[by[b]] = count(from, before(left, x.right)) > count(to, before(right, x.left + 1));
+            }
+            for (int i = a; i < b; ++i) add(from, before(left, t[by[i]].left)), add(to, before(right, t[by[i]].right));
+        }
+        return v;
+    }
     void taught(const Sample& S, vector<Table>& T, int threads) const {
         vector<Junction*> X;
         vector<Look::Known> x;
         vector<u8> parts;
         vector<Asked> asked;
+        // An annotation that holds a gene has its main introns, and these overlap the others: so if none of it does, a weak one
+        // is most often of a gene that it lacks, and a strong one can as well be of one that it holds
+        vector<vector<u8>> less(T.size());
+        each_of(T.size(), threads, [&](size_t t) { less[t] = weaker(T[t]); });
         for (int t = 0; t < (int)T.size(); ++t)
-            for (auto& j : T[t]) {
+            for (size_t i = 0; i < T[t].size(); ++i) {
+                Junction& j = T[t][i];
                 X.push_back(&j), x.push_back(look(j));
-                asked.push_back({j.guided, S.guide.crossed(t / 2, t % 2, {j.left, j.right})});
+                asked.push_back({j.guided, (u8)(S.guide.crossed(t / 2, t % 2, {j.left, j.right}) + 2 * less[t][i])});
                 parts.push_back(part(S.chrom[t / 2], S.size[t / 2], j.left, j.right));
             }
         if (X.empty()) return;
@@ -1008,21 +1047,65 @@ class Slips {
             if (!asked[i].known) before += X[i]->real, after += real[i];
             X[i]->blind = real[i], X[i]->real = asked[i].known ? held.after(real[i], asked[i]) : real[i];
         }
-        LOG("the annotation holds %.2f%% of the real introns, and %.2f%% of those that overlap others of it; of the mistakes %.4f "
-            "as large shares; of those that it lacks %.0f are real, by what it teaches, and %.0f without it",
-            100 * held.real({}), 100 * held.real({false, 1}), held.wrong({}) / held.real({}), (double)after, (double)before);
+        LOG("the annotation holds %.2f%% of the real introns, and %.2f%% where others of it overlap them; of those that a stronger "
+            "one overlaps %.2f%% and %.2f%%; of the mistakes %.4f as large shares; of those that it lacks %.0f are real, by what it "
+            "teaches, and %.0f without it",
+            100 * held.real({}), 100 * held.real({false, 1}), 100 * held.real({false, 2}), 100 * held.real({false, 3}),
+            held.wrong({}) / held.real({}), (double)after, (double)before);
     }
     // Genes were copied without their introns, too. Where the genome lacks such a copy, reads of it, which are no reads of
-    // a transcript, show the introns of the gene: in genomic DNA up to one for so many covered bases. Of the introns that
-    // look real only those beyond this number must be so. Returns their share. Those do not count where an annotation put
-    // most of the reads: whether these are of transcripts at all they must show by themselves
+    // a transcript, show the introns of the gene: in genomic DNA up to one for so many covered bases. It has as many reads as
+    // these, or a multiple if there are more such copies: one in m * m * m has m times as many or more. Of the introns that
+    // look real only those beyond this number must be so. The more reads they have, the more of them must: from the deepest
+    // ones on there may be fewer and fewer for one such copy. Those do not count where an annotation put most of the reads.
+    // And transcripts reach every depth up to that of the deepest one: where neither here nor deeper a single intron shows by
+    // itself that it is real, none must be, whatever an annotation says
     static constexpr double COPY = 5e5;
-    double lasting(const vector<Table>& T) const {
-        Sum real;
+    Lasting lasting(const vector<Table>& T) const {
+        array<Sum, Lasting::N> real, none;  // and how likely, as a logarithm, it is that not a single one is real
+        Sum all;
         for (auto& t : T)
-            for (auto& x : t) real += 2 * x.moved < x.all ? x.real : 0;
-        LOG("%.0f introns look real; up to %.0f of them can come from copies of genes", (double)real, copies);
-        return std::max(0.0, 1 - copies / std::max(1e-9, (double)real));
+            for (auto& x : t) {
+                if (2 * x.moved >= x.all) continue;
+                const int k = Lasting::level(x.all);
+                real[k] += x.real, all += x.real, none[k] += std::log1p(-std::min(1 - 1e-6, (double)x.real));
+            }
+        array<double, Lasting::N> copy{};  // introns that come from copies, by the number of their reads
+        for (int k = 1; k < Lasting::N; ++k)
+            for (int j = 1; j <= k; ++j) {  // from places of this depth, if there are so many copies
+                auto more = [&](int k) { return k < Lasting::N ? std::pow(std::min(1.0, Lasting::from(j) / Lasting::from(k)), 3) : 0; };
+                copy[k] += bases[j] / COPY * (more(k) - more(k + 1));
+            }
+        // Before any is seen it is as likely that none of a group is of a transcript as that some are, and if some are, any
+        // order of magnitude of their number is as likely as any other, up to that of all
+        double orders = 0;
+        for (int k = 1; k <= std::max(1L, std::lround(all)); ++k) orders += 1.0 / k;
+        auto must = [&](double real, double copies) {
+            if (!(real > 0) || !(copies > 0)) return real > 0 ? 1.0 : 0.0;
+            const int n = std::max(1L, std::lround(real));  // one that can be of a transcript is weighed, too
+            auto likely = [&](int k) { return k * std::log(copies) - log_gamma(k + 1.0); };  // so many are of copies
+            const double top = likely(std::min(n, (int)copies));
+            double some = 0, any = std::exp(likely(n) - top);
+            for (int k = 0; k < n; ++k) {
+                const double p = std::exp(likely(k) - top) / orders;
+                some += p / n, any += p / (n - k);
+            }
+            return some / any;
+        };
+        Lasting L;
+        double least = 0;
+        const auto pool = falling(Lasting::N, [&](int k) { return pair<double, double>(copy[k], real[k]); });
+        for (size_t i = 0; i < pool.size(); ++i) {
+            least = std::max(least, must(pool[i].all, pool[i].n));
+            std::fill(&L.share[pool[i].from], i + 1 < pool.size() ? &L.share[pool[i + 1].from] : L.share.end(), least);
+        }
+        double no = 0, most = 0;
+        for (int k = Lasting::N - 1; k >= 0; --k) no += none[k], L.share[k] *= 1 - std::exp(no);
+        for (float& x : L.share) x = most = std::max(most, (double)x);
+        LOG("%.0f introns look real; up to %.0f of them can come from copies of genes: of those with 1, 10 and 100 molecules "
+            "%.1f%%, %.1f%% and %.1f%% must be real",
+            (double)all, std::accumulate(copy.begin(), copy.end(), 0.0), 100 * L(1), 100 * L(10), 100 * L(100));
+        return L;
     }
     static void bound(Laws& L) {
         for (int g = 0; g < GROUPS; ++g)
@@ -1109,12 +1192,12 @@ class Slips {
         }
         if (genome) look(S, T, threads);
         const int rounds = settle(T, order, threads);
-        const double share = S.lasting = genome ? lasting(T) : 1;
+        if (genome) S.lasting = lasting(T);
         for (auto& t : T)
             for (auto& x : t) x.blind = x.real;
         if (!S.guide.empty()) taught(S, T, threads);
         for (auto& t : T)
-            for (auto& x : t) x.real *= share, x.blind *= share;
+            for (auto& x : t) x.lasting = S.lasting(x.all), x.real *= x.lasting, x.blind *= x.lasting;
         size_t all = 0, wrong = 0, moved = 0, cuts = 0;
         for (int k = 0; k < 2 * n; ++k) {
             auto& t = T[k];
@@ -1146,8 +1229,8 @@ class Slips {
             const Clues C(S, mainly, both, length, repeats, std::min(0.1, std::max(1e-3, wrong)), known, threads);
             for (int t = 0; t < 2 * n; ++t)
                 for (auto& x : C.found[t]) {
-                    const double p = share * x.odds / (1 + x.odds);
-                    if (p >= 0.5) fresh[t].push_back({x.left, x.right, (float)p, (float)x.ends, (float)p});
+                    const double some = S.lasting(x.ends), p = some * x.odds / (1 + x.odds);
+                    if (p >= 0.5) fresh[t].push_back({x.left, x.right, (float)p, (float)x.ends, (float)p, false, (float)some});
                 }
         }
         size_t onward = 0;
@@ -1178,7 +1261,7 @@ class Slips {
         LOG("%zu introns, %zu of them mistakes (%d rounds); molecules corrected %zu "
             "times, divided %zu times; %zu go on beyond their alignment",
             all, wrong, rounds, moved, cuts, onward);
-        gather(S.read, nullptr, owned, threads);  // those that are alike now, once; and again by position
+        gather(S.read, owned, threads);  // those that are alike now, once; and again by position
         divide(S, T, fresh, island, threads);
     }
 
@@ -1277,7 +1360,7 @@ class Slips {
             int segment, k;
             Coded code;
         };
-        vector<Part> part;
+        vector<Part> part, other;
         for (int c = 0; c < n; ++c) {
             each_of(S.read[c].size(), threads, [&](size_t k) {
                 Coded& x = S.read[c][k];
@@ -1305,17 +1388,38 @@ class Slips {
                          x != t.end() && x->left < r.to; ++x)
                         if (x->to == -1)
                             S.segment[r.segment].trust[s].push_back(
-                                {x->left, x->right, (float)x->real, (float)x->all, x->blind, x->own});
+                                {x->left, x->right, (float)x->real, (float)x->all, x->blind, x->own, x->lasting});
                     auto& v = S.segment[r.segment].trust[s];
                     for (auto& x : fresh[2 * c + s])
                         if (x.left >= r.from && x.left < r.to) v.push_back(x);
                     std::sort(v.begin(), v.end());
                 }
         }
-        vector<vector<Coded>>().swap(S.read);
-        std::sort(part.begin(), part.end(),
-                  [](const Part& a, const Part& b) { return std::tie(a.segment, a.k) < std::tie(b.segment, b.k); });
-        for (auto& p : part) S.segment[p.segment].part.push_back(std::move(p.code));
+        // Other places of reads, corrected as well; elsewhere there is nothing. Which of them count once does not depend on
+        // how many come at a time: they are alike before, and then begin at the same place
+        gather(S.other, false, threads, [&](int c, int k, const Molecules& M) {
+            Molecules N;
+            size_t none = 0;
+            correct(M.once(), &T[2 * c], nullptr, N, none, none, none);
+            std::map<int, Molecules> in;
+            for (size_t i = 0; i < N.size(); ++i) {
+                const auto r = std::upper_bound(range[c].begin(), range[c].end(), N[i]->first,
+                                                [](int y, const Range& z) { return y < z.from; });
+                if (r == range[c].begin() || N[i]->first >= r[-1].to) continue;
+                in[r[-1].segment].part(N, i, N[i], N.blocks(i), N.about(i), N.tails(i));
+            }
+            for (auto& x : in) {
+                Part p{x.first, k, Coded(x.second, false)};
+#pragma omp critical(part)
+                other.push_back(std::move(p));
+            }
+        });
+        vector<vector<Coded>>().swap(S.read), vector<vector<Coded>>().swap(S.other);
+        for (auto* v : {&part, &other}) {
+            std::sort(v->begin(), v->end(),
+                      [](const Part& a, const Part& b) { return std::tie(a.segment, a.k) < std::tie(b.segment, b.k); });
+            for (auto& p : *v) (v == &part ? S.segment[p.segment].part : S.segment[p.segment].other).push_back(std::move(p.code));
+        }
     }
 };
 

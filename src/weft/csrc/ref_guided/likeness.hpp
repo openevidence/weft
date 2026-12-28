@@ -262,11 +262,15 @@ class Likeness {
                     expected[a][b] = (1 - ODD) * ((a == GT) * (1 - ODD) + ODD * any[a]) * ((b == AG) * (1 - ODD) + ODD * any[b]);
             expected[GC][AG] += ODD / 2, expected[AT][AC] += ODD / 2;
         }
-        // The gaps that there could be among seeming main introns, if so many bases are covered deeply enough to show one
+        // The gaps that there could be among seeming main introns, if so many bases are covered deeply enough to show one. A
+        // species can have introns with a pair of bases of its own, too: then all that have it look like introns otherwise
         void count(const vector<Main>& v, double bases) {
-            double usual = 0;
-            for (auto& x : v) usual += common(x.a, x.b);
-            gaps = (1 + v.size() - usual) / (EVERY / std::max(1.0, bases) + 1 - PLACED);
+            array<array<double, 16>, 16> speaks{};
+            for (auto& x : v) speaks[x.a][x.b] += x.like5 + x.like3;
+            double usual = 0, others = 1;
+            for (auto& x : v)
+                common(x.a, x.b) ? usual += 1 : others += 1 / (1 + ODD / (1 - ODD) * std::exp(std::min(700.0, speaks[x.a][x.b])));
+            gaps = others / (EVERY / std::max(1.0, bases) + 1 - PLACED);
             show = usual ? std::max(0.0, 1 - PLACED * gaps / usual) : 0;
             many = v.size();
         }

@@ -19,14 +19,17 @@ struct Draft {  // a transcript while its gene is worked on
     float blind = 1;     // what of this would be left if the annotation did not hold it
     float strength = 0;  // molecules
     float fit = 0;       // molecules that agree with it all along and end where it does
-    float kept = 0;  // an intron that it keeps, or in which it begins or ends: spliced molecules for one that is not
-    float whole = 0, full = 0, others[2] = {0, 0};  // molecules, see Transcript
+    float kept = 0;              // see Transcript, and Gene
+    vector<Gene::Kept> keeps;
+    float whole = 0, full = 0;           // molecules, see Transcript
     bool begins = false, stops = false;  // where whole molecules begin, or end, while others pass
     bool foreign = false;                // see Transcript
     bool told = false;                   // only the annotation suggests it
     bool helped = false;                 // without the annotation one of its introns would be taken for a mistake
     double shown = 1;                    // then the probability that they show it nevertheless
     double needed = 1;                   // see Transcript
+    int said[2] = {0, 0};                // see there; and so many molecules begin, or end, there
+    float many[2] = {0, 0};
 };
 
 // Concentration of the Ewens sampling law that expects T kinds among C + 1 molecules: the number of molecules that a
@@ -74,10 +77,9 @@ class Locus {  // the transcripts of one connected part of an exon graph
   public:
     vector<Draft> T;
     vector<Gene::Spliced> spliced;
-    double unfinished[2] = {0, 0};  // see Gene
-    // nodes: its stretches in order; paths: molecules over them; inside: molecules within one of them
-    Locus(const Exons& e, vector<int>&& nodes, Paths&& paths, vector<array<float, 2>>&& inside_)
-        : E(&e), Q(std::move(paths)), inside(std::move(inside_)), id(std::move(nodes)), n(id.size()) {
+    vector<float> unfinished;  // see Gene
+    // nodes: its stretches in order; paths: molecules over them
+    Locus(const Exons& e, vector<int>&& nodes, Paths&& paths) : E(&e), Q(std::move(paths)), id(std::move(nodes)), n(id.size()) {
         for (int i : id) breaks.push_back(i < 0 ? array<float, 2>{e.breaks_at[0], e.breaks_at[1]} : e.breaks[i]);
     }
     void solve() {
@@ -111,12 +113,10 @@ class Locus {  // the transcripts of one connected part of an exon graph
     }
     Gene kept() const {
         Gene G;
-        G.chrom = E->G.chrom, G.strand = E->strand;
-        std::copy(unfinished, unfinished + 2, G.unfinished);
+        G.chrom = E->G.chrom, G.strand = E->strand, G.segment = &E->G - &E->S.segment[0], G.keep = unfinished;
         G.node.reserve(n);
         for (int i = 0; i < n; ++i) G.node.push_back({node(i).lo, node(i).hi});
-        G.spliced = spliced, G.inside = inside, G.breaks = breaks;
-        G.keep(Q);
+        G.spliced = spliced;
         size_t runs = 0;
         for (auto& t : T) runs += t.path.size();
         G.run.reserve(runs), G.T.reserve(T.size());
@@ -126,9 +126,10 @@ class Locus {  // the transcripts of one connected part of an exon graph
             k.lo = E->strand ? -t.exon.back().second : t.exon[0].first;
             k.hi = E->strand ? -t.exon[0].first : t.exon.back().second;
             k.depth = t.depth, k.length = t.length, k.real = t.real, k.kept = t.kept, k.whole = t.whole, k.full = t.full;
-            std::copy(t.others, t.others + 2, k.others);
+            k.keep = G.kept.size(), k.keeps = t.keeps.size(), G.kept.insert(G.kept.end(), t.keeps.begin(), t.keeps.end());
             k.begins = t.begins, k.stops = t.stops, k.foreign = t.foreign, k.told = t.told, k.helped = t.helped;
             k.blind = t.blind, k.shown = t.shown, k.needed = t.needed;
+            std::copy(t.said, t.said + 2, k.said);
             G.run.insert(G.run.end(), t.path.begin(), t.path.end());
             G.T.push_back(k);
         }
@@ -149,34 +150,6 @@ class Locus {  // the transcripts of one connected part of an exon graph
             // whole molecules with all its introns: one is as likely a mistake as not, and every further one halves that
             if (T[r].told) T[r].shown *= 1 - std::exp2(-D.complete[r]);
             if (T[r].x[evidence::KNOWN] == 0 && n < SOME) T[r].shown = 0;  // others explain all that suggests it
-        }
-        // How often do the whole molecules of others go as far as from the first intron to the last one of a transcript
-        // that no molecule shows in full?
-        struct Thing {
-            int from, to;  // stretches
-            double n;
-        };
-        vector<Thing> way[2];  // of molecules, and of transcripts
-        vector<int> ask;
-        for (size_t r = 0; r < T.size(); ++r)
-            if (!(T[r].full > 0) && T[r].whole > 0) ask.push_back(r);
-        if (ask.empty()) return;
-        for (size_t f = 0; f < Q.size(); ++f)
-            if (Q.v[f] > 0) way[0].push_back({Q[f][!Q[f][0]], Q[f][Q.length(f) - 1 - (Q[f][Q.length(f) - 1] == n - 1)], Q.v[f]});
-        for (auto& t : T) way[1].push_back({t.path[0].second, t.path.back().first, t.whole});
-        std::sort(ask.begin(), ask.end(), [&](int a, int b) { return T[a].path[0].second < T[b].path[0].second; });
-        for (int k : {0, 1}) {
-            auto& w = way[k];
-            std::sort(w.begin(), w.end(), [](const Thing& a, const Thing& b) { return std::tie(a.from, a.to, a.n) < std::tie(b.from, b.to, b.n); });
-            vector<double> sum(n + 1, 0);  // of those that end in some stretches, as a Fenwick tree from the last one on
-            size_t i = 0;
-            for (int r : ask) {
-                for (; i < w.size() && w[i].from <= T[r].path[0].second; ++i)
-                    for (int x = n - w[i].to; x <= n; x += x & -x) sum[x] += w[i].n;
-                double all = 0;
-                for (int x = n - T[r].path.back().first; x > 0; x -= x & -x) all += sum[x];
-                T[r].others[k] = std::max(0.0, k ? all - T[r].whole : all);
-            }
         }
     }
     static constexpr int NOWHERE = INT32_MIN;
@@ -218,7 +191,6 @@ class Locus {  // the transcripts of one connected part of an exon graph
     };
     const Exons* E;
     Paths Q;  // different paths of molecules
-    vector<array<float, 2>> inside;
     vector<array<float, 2>> breaks;  // chance that a whole molecule begins, or ends, in a stretch because it is broken
     vector<int> id;
     int n, longest = 0;  // stretches of the locus, and of the longest molecule
@@ -336,13 +308,24 @@ class Locus {  // the transcripts of one connected part of an exon graph
         });
         return s;
     }
+    int at(int x) const {  // the stretch with this base
+        int lo = 0, hi = n;
+        while (hi - lo > 1) {
+            const int m = (lo + hi) / 2;
+            (node(m).lo <= x ? lo : hi) = m;
+        }
+        return lo;
+    }
+    // The share of the molecules at both sites of a main intron that keep it; -1 if it is none
+    double keep(const Intron& x) const {
+        if (strongest(x.left, true) != &x || strongest(x.right, false) != &x) return -1;
+        const double a = on(at(x.left - 1)), b = on(at(x.right) - 1);
+        return x.nl > a && x.nr > b ? (a + b) / (a + b + x.nl + x.nr) : -1;
+    }
     void splicing() {
         for (auto& s : step) {
-            if (s.intron < 0 || !real(s.u) || !real(s.v)) continue;
-            const Intron& x = E->J[s.intron];
-            const double a = on(s.u), b = on(s.v - 1);
-            if (strongest(x.left, true) != &x || strongest(x.right, false) != &x || x.nl <= a || x.nr <= b) continue;
-            unfinished[0] += a / (x.nl + 1) + b / (x.nr + 1), unfinished[1] += 2;
+            const double x = s.intron < 0 || !real(s.u) || !real(s.v) ? -1 : keep(E->J[s.intron]);
+            if (x >= 0) unfinished.push_back(x);
         }
     }
     int find(int u, int v) const {
@@ -537,6 +520,18 @@ class Locus {  // the transcripts of one connected part of an exon graph
             t.helped |= J.blind < (J.placed ? 0.5 : 0.25);  // half of it, if it may as well be elsewhere
         }
         t.x[evidence::KNOWN] = t.told ? -1 : 1;
+        // It begins and ends where the annotation says, unless at least twice as many molecules, and two, do so elsewhere
+        for (int s : {0, 1}) {
+            pair<float, i64> best(-1, 0);  // most molecules, and then nearest to where they are
+            int at = 0;
+            for (u32 i = K.from[k]; i < K.from[k + 1]; ++i) {
+                const int a = s ? K.span[i].second : K.span[i].first;
+                const auto* p = E->told(s, a, id[outwards(s, s ? t.path.back().first : t.path[0].second, a)]);
+                const pair<float, i64> now(p ? p->n : 0, -std::llabs((i64)a - t.said[s]));
+                if (now > best) best = now, at = a;
+            }
+            if (t.many[s] < 2 * (best.first + 1) || -best.second <= Exons::WIDE / 2) t.said[s] = at;
+        }
     }
     // -log of the probability that a path goes the given way, in one direction: molecules are followed from one of its
     // stretches on, and vote from a later one
@@ -577,18 +572,20 @@ class Locus {  // the transcripts of one connected part of an exon graph
         }
     }
     bool goes_on(int u) const { return u + 1 < n && real(u + 1) && adjacent(u, u + 1) && find(u, u + 1) >= 0; }
+    int outwards(int s, int u, int at) const {  // the stretch where an exon begins (0), or ends (1), that reaches from u to there
+        if (s)
+            while (goes_on(u) && node(u + 1).lo < at) ++u;
+        else
+            while (u > 0 && real(u - 1) && node(u - 1).hi > at && goes_on(u - 1)) --u;
+        return u;
+    }
     // The stretches in which transcript k of the annotation begins and ends, if its first and its last intron lie beside
     // these; and what speaks for that. Of several such transcripts the ends count for which most speaks
     Block edges(const Guide::Strand& K, int k, const Block between, Path& P) const {
         Block ends = between;
         for (u32 i = K.from[k]; i < K.from[k + 1]; ++i)
             for (int s : {0, 1}) {
-                int u = s ? between.second : between.first;
-                const int at = s ? K.span[i].second : K.span[i].first;
-                if (s)
-                    while (goes_on(u) && node(u + 1).lo < at) ++u;
-                else
-                    while (u > 0 && real(u - 1) && node(u - 1).hi > at && goes_on(u - 1)) --u;
+                const int at = s ? K.span[i].second : K.span[i].first, u = outwards(s, s ? between.second : between.first, at);
                 const auto k_ = E->known_at(s, at, id[u]);
                 if (i > K.from[k] && (k_.first < P.known[s].first || (k_.first == P.known[s].first && (s ? at <= P.ends[1] : at >= P.ends[0]))))
                     continue;
@@ -707,8 +704,11 @@ class Locus {  // the transcripts of one connected part of an exon graph
         const int m = t.path.size() - 1;
         double least = 1e18, sum = 0, own = 1e18, sum_own = 0, through = 1e18, through_s = 1, dip = 1e18, share = 1,
                distinct = 1e18, odds = 1e18, most = 0, beside = 1, hole = 0, whole_ = 1, ends = 20, inner = -20,
-               reach = 1e18;
+               reach = 1e18, lasting = 0;
         int weakest = -1;
+        auto keeps = [&](const Intron& x, double times) {
+            t.keeps.push_back({(float)times, (float)keep(x)}), t.kept = std::max(t.kept, (float)times);
+        };
         for (int i = 0; i <= m; ++i) {
             const int x = t.path[i].first, y = t.path[i].second;
             const int lo = left && x == from ? node(x).after
@@ -792,12 +792,12 @@ class Locus {  // the transcripts of one connected part of an exon graph
                         double k = on(z);
                         for (int v = z + 1; v < y && node(v).hi <= s->right; ++v)
                             if (node(v).hi == s->right && on(v)) k = std::min(k, on(v));
-                        t.kept = std::max(t.kept, (float)(s->nl / k));
+                        keeps(*s, s->nl / k);
                     }
                 }
                 if (node(z).ends & 2 && !i) {
                     const Intron* s = strongest(site, false);
-                    if (s && s->left < lo) t.kept = std::max(t.kept, (float)(s->nr / on(z)));
+                    if (s && s->left < lo) keeps(*s, s->nr / on(z));
                 }
             }
             if (i == m) break;
@@ -805,7 +805,7 @@ class Locus {  // the transcripts of one connected part of an exon graph
             const double c = step[e].n, o = agree(e, P.run, a + i);
             const Intron& J = E->J[step[e].intron];
             t.intron.push_back(step[e].intron);
-            t.real *= J.real, t.foreign |= J.own;
+            t.real *= J.real / J.lasting, lasting = std::max(lasting, (double)J.lasting), t.foreign |= J.own;
             const double near = std::max({1.0, o, (double)node(y).last, (double)node(t.path[i + 1].first).first});
             if ((o + 0.5) / (near + 0.5) < t.part || !t.around) t.part = (o + 0.5) / (near + 0.5), t.around = near;
             if (c < least) least = c, weakest = step[e].intron;
@@ -817,6 +817,7 @@ class Locus {  // the transcripts of one connected part of an exon graph
             distinct = std::min(distinct, o * J.distinct / std::max(1, J.n));
         }
         if (weakest < 0) return;
+        t.real *= lasting;  // it is of a transcript, or a copy of one in genomic DNA is: this is the same for all its introns
         if (left) hole -= node(from).hole;
         if (right) hole -= node(to).hole;
         t.seed = t.piece ? most : P.n;
@@ -839,6 +840,13 @@ class Locus {  // the transcripts of one connected part of an exon graph
             });
         const double mean = std::exp(sum / m);
         const Block last = t.exon[m];
+        // It is said to begin, and to end, where most molecules do, if these are more than by chance; else as far as any goes
+        for (int s : {0, 1}) {
+            t.said[s] = s ? last.second : t.exon[0].first;
+            if ((s ? right : left) || E->site.empty()) continue;
+            const auto& q = E->site[id[s ? t.path[m].second : t.path[0].first]][s];
+            if ((s ? t.stops : t.begins) || q.most > 0) t.said[s] = q.at, t.many[s] = q.most;
+        }
         using namespace evidence;
         auto& x = t.x;
         x[OWN] = lg(own);

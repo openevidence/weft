@@ -93,11 +93,12 @@ class Reads {
         double whole = 0, whole_bases = 0;
         // spliced reads of pairs, and single ones; of these, in the direction of the transcript; and without a strand
         double spliced[2] = {}, same[2] = {}, silent = 0;
+        double elsewhere[2] = {};  // other places of reads that lie in several, as the aligner says; and those in the file
         void add(const Count& o) {
             for (int l = 0; l <= LONG; ++l) length[l] += o.length[l];
             records += o.records, used += o.used, pairs += o.pairs, joined += o.joined, single += o.single;
             bases += o.bases, wrong += o.wrong - 1, aligned += o.aligned - 100, whole += o.whole, whole_bases += o.whole_bases, silent += o.silent;
-            for (int k : {0, 1}) spliced[k] += o.spliced[k], same[k] += o.same[k];
+            for (int k : {0, 1}) spliced[k] += o.spliced[k], same[k] += o.same[k], elsewhere[k] += o.elsewhere[k];
         }
     };
     struct Blocks {
@@ -151,6 +152,9 @@ class Reads {
         bool one, pair, second, whole;  // not a pair; its mate lies on the same chromosome
         u8 ends;       // which of its ends have a tail
         bool reverse;  // the aligned read
+        bool other;    // an alignment beside the first one of the read
+        bool both;     // what is wrong counts for it and its mate
+        Link link;
     };
     struct Pile {
         vector<Read> read;
@@ -161,10 +165,10 @@ class Reads {
         void clear() { read.clear(), block.clear(), right.clear(), tail.clear(), owner.clear(); }
     };
     struct Mate {
-        const u8* waited = nullptr;  // where the mate is kept, or its place in the present batch
+        const u8* waited = nullptr;  // the mate, if it came before, or its place in the present batch
         const Pile* pile = nullptr;
         int read = ALONE;
-        static constexpr int ALONE = -1, WAITS = -2, LEAVES = -3;  // the mate takes it with it
+        static constexpr int ALONE = -1, WAITS = -2, LEAVES = -3, WAITED = -4;  // LEAVES: the mate takes it with it
     };
     struct Slice : Pile {
         vector<Mate> mate;
@@ -178,11 +182,13 @@ class Reads {
     const Mend mend;            // introns that the aligner put beside annotated ones
     Cells* const cells;         // if they are of interest
     const int D;                // differences below this many bases are wobble of the alignment, not structure
+    const u64 file;             // its number, times 4
 
+    // An operation of an alignment; one for an intron that is none is a deletion
     static u32 op(const u8* cigar, int i) {
         u32 v;
         memcpy(&v, cigar + 4 * (size_t)i, 4);
-        return v;
+        return (v & 15) == 3 && v >> 4 < Molecules::INTRON ? v - 1 : v;
     }
     static int bits(const u8* seq, int y) { return seq[y >> 1] >> (y & 1 ? 0 : 4) & 15; }
     // the right bases in a row on one side of an intron, operation i of the alignment, from genome position x and read
@@ -201,6 +207,23 @@ class Reads {
             x += step * l, y += step * l;
         }
         return k;
+    }
+    // Beyond an intron of so many bases, operation i of the alignment: do more bases of the read fit there than if it went
+    // straight on? From genome position x and read position y on, up to its end or to the next intron
+    bool beyond(int c, const u8* cigar, int n, const u8* seq, int i, int step, int x, int y, int size) const {
+        int more = 0;
+        for (i += step; i >= 0 && i < n && more < RIGHT; i += step) {
+            const int l = op(cigar, i) >> 4, o = op(cigar, i) & 15;
+            if (o > 2 && o < 7) break;
+            if (o != 1 && o != 2)
+                for (int z = 0; z < l && more < RIGHT; ++z) {
+                    const int at = step > 0 ? x + z : x - 1 - z, b = bits(seq, step > 0 ? y + z : y - 1 - z);
+                    more += (b == 1 << G.base(c, at)) - (b == 1 << G.base(c, at - step * size));
+                }
+            if (o != 1) x += step * l;
+            if (o != 2) y += step * l;
+        }
+        return more > 0;
     }
     // Do the bases of the last exon show it? Operations i to last of the alignment, from genome position x and read
     // position y on
@@ -230,7 +253,6 @@ class Reads {
         static constexpr int GT = 19, GC = 17, AG = 2, AT = 3, AC = 1, CT = 11;
         int more = 0;  // introns that have them on the forward strand, less those that have them on the other
         for (int i = 0; i + 1 < n; ++i) {
-            if (b[i + 1].first < b[i].second + 4) continue;
             const int l = two(b[i].second), r = two(b[i + 1].first - 2);
             more += ((l == GT || l == GC) && r == AG) || (l == AT && r == AC);
             more -= (l == CT && (r == AC || r == GC)) || (l == GT && r == AT);
@@ -246,15 +268,20 @@ class Reads {
         if (name < 1 || bases < 0 || a.chrom >= (int)B.size.size() ||
             32 + name + 4 * (i64)ops + ((i64)bases + 1) / 2 + bases > e - p)
             return;  // its parts do not fit: it is not used
-        if (flag & 0x904 || a.chrom < 0) return;
+        if (flag & 0x804 || a.chrom < 0) return;
+        a.other = flag & 0x100;
         const u8 *q = p + 32, *cigar = q + name, *seq = cigar + 4 * (size_t)ops;
         a.doubt = p[9] >= SURE ? 0 : p[9] ? 1 : 2;
         a.places = 1;
         int n = ops, wrong = -1;
+        bool both = false;  // that number is of both mates
         a.strand = 2;
         Owner owner;
         u64 h = 1469598103934665603ULL;
         for (int i = 0; i + 1 < name; ++i) h = (h ^ q[i]) * 1099511628211ULL;
+        const u64 id = mix(h);
+        int chain[2] = {0, 0};  // scores of the best place and of the second one, from minimap2
+        bool counted = false;   // the aligner says how many places there are
         const u8* t = seq + ((size_t)bases + 1) / 2 + bases;
         bool told = false;
         while (t + 3 < e) {
@@ -300,31 +327,36 @@ class Reads {
             }
             if (is_int) {
                 if (k0 == 'N' && k1 == 'H')
-                    a.places = std::min(65535, std::max(1, iv)), a.doubt = a.places > 1 ? 2 : p[9] < SURE;
-                if ((k0 == 'N' || k0 == 'n') && k1 == 'M') wrong = iv;
+                    a.places = std::min(65535, std::max(1, iv)), a.doubt = a.places > 1 ? 2 : p[9] < SURE, counted = true;
+                if ((k0 == 'N' || k0 == 'n') && k1 == 'M') wrong = iv, both = k0 == 'n' && flag & 1;
+                if (k0 == 's' && (k1 == '1' || k1 == '2')) chain[k1 == '2'] = iv;
                 if (k0 == 'H' && k1 == 'I') h = mix(h ^ (u64)(u32)iv);  // alignment index: mate shares the same number
             }
         }
         a.name = mix(h);
-        i64 covers = 0, holds = 0;  // bases of the genome and of the read
+        i64 covers = 0, holds = 0, bare = 0;  // bases of the genome and of the read, and those that are not aligned
         for (int i = 0; i < n; ++i) {
             const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
-            covers += 0x18d >> z & 1 ? l : 0, holds += 0x193 >> z & 1 ? l : 0;
+            covers += 0x18d >> z & 1 ? l : 0, holds += 0x193 >> z & 1 ? l : 0, bare += z == 4 || z == 5 ? l : 0;
         }
+        if (a.other || (counted ? a.places > 1 : 2 * chain[1] > chain[0] || a.doubt == 2))
+            a.both = both, a.link = {id >> 16 << 16 | file, (u16)std::clamp(wrong, 0, 65535), (u16)std::min<i64>(bare, 65535)};
         const int start = Bam::i32(p + 4);  // no alignment leaves its chromosome or its read
         if (start < 0 || start + covers > B.size[a.chrom] || (bases && holds != bases)) return;
         const size_t o = S.block.size();
         int x = start, from = x, y = 0, aligned = 0;
         const int c = number[a.chrom];
-        const bool known = c >= 0 && !G.empty() && G.size(c) && bases;
+        const bool lies = c >= 0 && !G.empty() && G.size(c), known = lies && bases && !a.other;
         for (int i = 0; i < n; ++i) {
             const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
             if (z == 3) {
                 if (x > from) {
                     S.block.push_back({from, x}), aligned += x - from;
-                    S.right.push_back(known ? std::min(right(c, cigar, n, seq, i, -1, x, y),
-                                                       right(c, cigar, n, seq, i, 1, x + l, y))
-                                            : UNTOLD);
+                    // an aligner that knows an annotation puts its introns even where a read fits as well straight on
+                    S.right.push_back(!known ? UNTOLD
+                                      : beyond(c, cigar, n, seq, i, -1, x, y, l) && beyond(c, cigar, n, seq, i, 1, x + l, y, l)
+                                          ? 1 + std::min(right(c, cigar, n, seq, i, -1, x, y), right(c, cigar, n, seq, i, 1, x + l, y))
+                                          : Molecules::MUTE);
                 }
                 x += l;
                 from = x;
@@ -335,23 +367,26 @@ class Reads {
         if (x > from) S.block.push_back({from, x}), aligned += x - from;
         S.right.resize(S.block.size(), UNTOLD);
         if (S.block.size() == o) return;
-        if (known && !told) a.strand = strand(c, S.block.data() + o, S.block.size() - o);
+        if ((known || (lies && a.other)) && !told) a.strand = strand(c, S.block.data() + o, S.block.size() - o);
         a.whole = !(flag & 1) && aligned > SHORT;
         a.tail = S.tail.size();
         if (known && bases >= Tail::IN) tails(c, cigar, n, seq, bases, wrong, o, a, S);
         if (known && !mend.empty() && S.block.size() > o + 1) annotated(c, cigar, n, seq, bases, start, o, a, S);
         a.first = o, a.n = S.block.size() - o;
         if (!a.n) return;
-        ++C.used;
-        if (wrong >= 0) C.wrong += wrong, C.aligned += aligned;
         a.at = start, a.next = Bam::i32(p + 24);
         const bool one = !(flag & 1), first = one || (flag & 64);
         a.one = one, a.reverse = flag & 16, a.dir = a.reverse == first, a.second = !first;
         a.pair = !one && !(flag & 8) && Bam::i32(p + 20) == a.chrom && a.next >= 0;
-        if (a.strand < 2)
-            ++C.spliced[one], C.same[one] += a.strand == a.dir;
-        else
-            C.silent += a.n > 1;
+        if (a.places > 1) C.elsewhere[a.other] += a.other ? 1 : a.places - 1;
+        if (!a.other) {
+            ++C.used;
+            if (wrong >= 0) C.wrong += wrong, C.aligned += aligned;
+            if (a.strand < 2)
+                ++C.spliced[one], C.same[one] += a.strand == a.dir;
+            else
+                C.silent += a.n > 1;
+        }
         if (cells) a.owner = S.owner.size(), S.owner.push_back(owner);
         S.read.push_back(a);
     }
@@ -428,7 +463,7 @@ class Reads {
                     if (!gain) continue;
                     if (s) std::reverse(best.begin(), best.end()), std::reverse(beside.begin(), beside.end());
                     w.in.insert(w.in.end(), best.begin(), best.end());
-                    for (int z : beside) w.right.push_back(z | Molecules::MOVED);
+                    for (int z : beside) w.right.push_back((1 + z) | Molecules::MOVED);
                     w.gain += gain, many = 1 + two, found = true;
                 }
                 if (!found) {
@@ -524,16 +559,18 @@ class Reads {
                 {P.right.begin() + r.first, P.right.begin() + r.first + r.n}};
     }
     void put(const Blocks& x, size_t cut, int strand, int dir, u8 doubt, u16 places, bool whole, bool one, u8 ends,
-             const Tail* t, const Owner* o, int chrom, Molecules& M) const {
+             const Tail* t, const Owner* o, const Link& link, int chrom, Molecules& M) const {
         const int n = x.b.size();
         const u64 h = Molecules::content(x.b.data(), n, cut, strand, B.size[chrom]);
         const int info = (strand < 2 ? strand : 2 | dir) | whole << 3 | (int)(h >> 61) << 4 | one << 7 | Molecules::bits(doubt);
-        M.add(x.b.data(), x.right.data(), n, {(int)cut, (u16)info, 1, 0, places, ends}, t, o, 1);
+        M.add(x.b.data(), x.right.data(), n, {(int)cut, (u16)info, 1, 0, places, ends, link}, t, o, 1);
     }
     void single(const Pile& P, const Read& r, Molecules& M, Count& C) const {
         const Blocks x = blocks(P, r);
+        Link link = r.link;
+        if (link.name && !r.one) link.name += 1 + r.second;  // the mates of a pair are not taken for each other
         put(x, x.b.size(), r.strand, r.dir, r.doubt, r.places, r.whole, r.one, r.ends, P.tail.data() + r.tail,
-            P.owner.data() + r.owner, r.chrom, M);
+            P.owner.data() + r.owner, link, r.chrom, M);
         int l = 0;
         for (auto& y : x.b) l += y.second - y.first;
         ++C.single, C.bases += l;
@@ -547,10 +584,13 @@ class Reads {
         Blocks a = blocks(P, p), b = blocks(Q, q), m;
         const Pile *pa = &P, *pb = &Q;
         const Read *ra = &p, *rb = &q;
-        if (b.b[0] < a.b[0]) std::swap(a, b), std::swap(pa, pb), std::swap(ra, rb);
+        if (b.b < a.b || (b.b == a.b && rb->reverse < ra->reverse)) std::swap(a, b), std::swap(pa, pb), std::swap(ra, rb);
         const int strand = std::min(p.strand, q.strand);
         const u8 doubt = std::max(p.doubt, q.doubt);
         const u16 places = std::max(p.places, q.places);
+        const Link link{std::max(p.link.name, q.link.name),
+                        p.both ? std::max(p.link.off, q.link.off) : (u16)std::min(65535, p.link.off + q.link.off),
+                        (u16)std::min(65535, p.link.bare + q.link.bare)};
         Owner owner;
         if (cells) {  // of either mate, if one of them does not say it
             const Owner &o = P.owner[p.owner], &x = Q.owner[q.owner];
@@ -569,7 +609,7 @@ class Reads {
                 if (y) ends |= 1 << k, v[z++] = *y;
                 ++k;
             }
-            put(x, cut, strand, p.dir, doubt, places, false, false, ends, v, &owner, p.chrom, M);
+            put(x, cut, strand, p.dir, doubt, places, false, false, ends, v, &owner, link, p.chrom, M);
         };
         if (a.b.back().second <= b.b[0].first) {
             const int l = b.b[0].second - a.b[0].first;
@@ -603,72 +643,132 @@ class Reads {
             all(b, b.b.size(), {end(pb, rb, 0), end(pb, rb, 1)});
         }
     }
-    // Reads whose mates have not come yet, in the order in which they came, each in a few bytes; and a table of their names
-    struct Waiting {
-        static constexpr u32 FREE = ~0u, GONE = ~0u - 1, HERE = 1u << 31;  // HERE: one of the present batch
-        static constexpr int SIZE = 1 << 20;  // bytes: such a chunk goes back to the system when it is empty
-        struct Slot {
-            u32 name = 0, at = FREE;  // a part of the name; the number of the chunk and the place in it
+    // Reads whose mates come later, each in a few bytes. They lie by the place where both have come, in classes that are the
+    // narrower the closer it is: a radix heap. So those whose mates come now are found without a look at the others, however
+    // many wait; and only the bytes that came last are in memory. If the reads do not come by place, all wait for the end,
+    // and lie by a part of the name
+    class Later {
+        static constexpr int BITS = 4, WAYS = 1 << BITS, LEVELS = 64 / BITS;  // a place in digits
+        static constexpr size_t MUCH = 1 << 20;                              // bytes: more are written to the file
+        struct Class {
+            vector<Kept> old;
+            vector<u8> fresh;
         };
-        struct Chunk {
-            std::unique_ptr<u8[]> byte;
-            int used = 0, all = 0, left = 0;  // bytes; reads that came, and that still wait
-            i64 last = -1;                    // place of the last mate
-        };
-        vector<Chunk> chunk;
-        vector<int> empty;                         // chunks that can be used
-        int open = -1;                             // the one that is being filled
-        vector<Slot> slot = vector<Slot>(1 << 8);
-        size_t taken = 0, waits = 0;               // slots that are not free, and those with a read that waits
-        vector<pair<int, int>> here;               // slice and read, of the present batch
-        vector<u8> code;
-        Molecules one;
-        std::map<int, Molecules> alone;            // reads whose mates never come, by chromosome
-        vector<pair<int, Coded>> out;
+        array<array<Class, WAYS>, LEVELS> all;  // by the first digit that differs from the last place, and what it is
+        u64 last = 0;                           // none of them has a mate before it
+        size_t here = 0;                        // bytes in memory
+        bool sorted = true;
+        vector<u8> room;
+        u64 due(const u8* p) const {
+            const Read r = head(p);
+            return sorted ? both(r) : mix(r.name) % PARTS;
+        }
 
-        const u8* place(u32 at) const { return &chunk[at / SIZE].byte[at % SIZE]; }
-        static u64 name(const u8* p) {
-            u64 x;
-            memcpy(&x, p, 8);
-            return x;
+      public:
+        static constexpr u64 PARTS = 1 << 12, END = ~0ULL;
+        void add(const u8* p, size_t n) {
+            const u64 at = due(p);
+            const int z = at == last ? 0 : (63 - std::countl_zero(at ^ last)) / BITS;
+            auto& x = all[z][at >> BITS * z & (WAYS - 1)].fresh;
+            here -= x.size(), Coded::number(x, n), x.insert(x.end(), p, p + n), here += x.size();
+            if (here <= MUCH) return;
+            Class* most = &all[0][0];
+            for (auto& v : all)
+                for (auto& c : v)
+                    if (c.fresh.size() > most->fresh.size()) most = &c;
+            here -= most->fresh.size(), most->old.emplace_back(most->fresh), vector<u8>().swap(most->fresh);
         }
-        size_t first(u64 name) const { return name >> 12 & (slot.size() - 1); }
-        size_t next(size_t k) const { return (k + 1) & (slot.size() - 1); }
-        Slot& find(u64 name, u32 at) {
-            size_t k = first(name);
-            while (slot[k].at != at) k = next(k);
-            return slot[k];
+        template <class Fn>
+        void take(u64 to, Fn fn) {  // all whose mates come up to a place
+            vector<Class> v;
+            for (int z = 0; z < LEVELS; ++z)
+                for (u64 d = 0; d < WAYS; ++d) {
+                    Class& c = all[z][d];
+                    const u64 above = z + 1 < LEVELS ? last >> BITS * (z + 1) << BITS * (z + 1) : 0;
+                    if ((c.old.empty() && c.fresh.empty()) || (above | d << BITS * z) > to) continue;
+                    here -= c.fresh.size(), v.push_back(std::move(c)), c = Class();
+                }
+            last = to;
+            for (auto& c : v) {
+                auto each = [&](const u8* p, size_t bytes) {
+                    for (const u8* end = p + bytes; p < end;) {
+                        const size_t n = Coded::number(p);
+                        due(p) > to ? add(p, n) : fn(p, n);
+                        p += n;
+                    }
+                };
+                for (auto& x : c.old) each(x.read(0, x.size(), room), x.size()), x = Kept();
+                each(c.fresh.data(), c.fresh.size());
+            }
         }
-        void enter(u64 name, u32 at) {
-            Slot& x = find(name, FREE);
-            x.name = name >> 32, x.at = at;
-            ++taken, ++waits;
+        void any_order() {  // from now on
+            auto v = std::move(all);
+            all = {}, last = here = 0, sorted = false;
+            auto again = [&](const u8* p, size_t bytes) {
+                for (const u8* end = p + bytes; p < end;) {
+                    const size_t n = Coded::number(p);
+                    add(p, n), p += n;
+                }
+            };
+            for (auto& w : v)
+                for (auto& c : w) {
+                    for (auto& x : c.old) again(x.read(0, x.size(), room), x.size()), x = Kept();
+                    again(c.fresh.data(), c.fresh.size()), vector<u8>().swap(c.fresh);
+                }
         }
-        void leave(Slot& x) { x.at = GONE, --waits; }
     };
+    struct Come {
+        u32 key;
+        u32 size;   // so many bytes
+        size_t at;  // from here on
+    };
+    struct Waiting {
+        Later later;
+        vector<pair<int, int>> ask;      // slice and read of those in the present batch that have mates,
+        vector<pair<u32, u32>> slot;     // and a table of them: what mates have in common, and the number from 1 on
+        vector<pair<u32, size_t>> mate;  // of one of them, and where it is in these bytes
+        vector<u8> found, code;
+        vector<Come> come;               // those that can be put together now
+        vector<u8> bytes;
+        Molecules one;
+        Pile pile, other;
+        std::map<int, Molecules> alone;  // reads whose mates never come, by chromosome
+        vector<pair<int, Coded>> out;
+    };
+    static u32 key(const Read& r) {  // the same for both mates
+        return mix(mix(r.name + r.other) ^ ((u64)(u32)std::min(r.at, r.next) << 32 | (u32)std::max(r.at, r.next))) >> 32;
+    }
     // One that waits: name, place, how it lies, chromosome, place of the mate, and the molecule that it shows
     void keep(vector<u8>& o, const Pile& P, const Read& r, Molecules& M) const {
         o.resize(12);
         memcpy(&o[0], &r.name, 8), memcpy(&o[8], &r.at, 4);
-        o.push_back(r.reverse | r.second << 1 | r.dir << 2);
+        o.push_back(r.reverse | r.second << 1 | r.dir << 2 | r.other << 3 | r.both << 4);
         Coded::number(o, r.chrom);
         Coded::number(o, (u64)((u32)r.next - (u32)r.at));
         M.clear(), M.owned = cells;
         M.add(P.block.data() + r.first, P.right.data() + r.first, r.n,
-              {r.n, (u16)(r.strand | Molecules::bits(r.doubt)), 1, 0, r.places, r.ends}, P.tail.data() + r.tail,
+              {r.n, (u16)(r.strand | Molecules::bits(r.doubt)), 1, 0, r.places, r.ends, r.link}, P.tail.data() + r.tail,
               P.owner.data() + r.owner, 1);
-        Coded::put(o, M, 0, 1, 0, M[0]->first - r.at, cells ? &M.owner : nullptr);
+        Coded::put(o, M, 0, 1, 0, M[0]->first - r.at, r.link, cells ? &M.owner : nullptr);
     }
-    Read open(const u8* p, Molecules& M) const {
+    static Read head(const u8*& p) {  // all but the molecule
         Read r{};
         memcpy(&r.name, p, 8), memcpy(&r.at, p + 8, 4);
         p += 12;
-        r.reverse = *p & 1, r.second = *p >> 1 & 1, r.dir = *p >> 2 & 1, ++p;
+        r.reverse = *p & 1, r.second = *p >> 1 & 1, r.dir = *p >> 2 & 1, r.other = *p >> 3 & 1, r.both = *p >> 4 & 1, ++p;
         r.chrom = Coded::number(p), r.next = (int)((u32)r.at + (u32)Coded::number(p));
+        return r;
+    }
+    static bool mates(const Read& a, const Read& b) {
+        return a.name == b.name && a.second != b.second && a.other == b.other && a.chrom == b.chrom && a.at == b.next && a.next == b.at;
+    }
+    Read open(const u8* p, Molecules& M) const {
+        Read r = head(p);
         int start = r.at;
         M.clear(), M.owned = cells;
-        Coded::get(p, M, start);
+        Coded::get(p, nullptr, M, start);
         r.n = M.blocks(0), r.strand = M.strand(0), r.doubt = M.doubt(0), r.places = M.places[0], r.ends = M.ends[0], r.pair = true;
+        r.link = M.link[0];
         return r;
     }
     Read open(const u8* p, Molecules& M, Pile& P) const {  // the same as if it had just been read
@@ -677,20 +777,30 @@ class Reads {
         return r;
     }
     static i64 place(int chrom, int at) { return (i64)chrom << 32 | (u32)at; }
+    static i64 both(const Read& r) { return place(r.chrom, std::max(r.at, r.next)); }  // where it and its mate have come
     vector<Waiting> wait;  // by a part of the names
     int part(u64 name) const { return (name >> 8) % wait.size(); }
 
   public:
-    Reads(const Bam& B_, const Genome& G_, const Guide& guide, const vector<int>& number_, Cells* cells_, int D_, int th)
-        : B(B_), G(G_), number(number_), mend(G_, guide), cells(cells_), D(D_), wait(th) {}
-    // The molecules of a file, by chromosome
+    Reads(const Bam& B_, const Genome& G_, const Guide& guide, const vector<int>& number_, Cells* cells_, int D_, int th, int file_)
+        : B(B_), G(G_), number(number_), mend(G_, guide), cells(cells_), D(D_), file((u64)file_ % (1 << 14) * 4), wait(th) {}
+    // The molecules of a file, by chromosome, and then those of other alignments than the first one of a read
     vector<vector<Coded>> all(Bam& file, Count& total) {
         const int th = wait.size();
-        vector<vector<Coded>> out(B.chrom.size());
+        vector<vector<Coded>> out(list(0, true) * 2);
         vector<Count> C(th);
         vector<Slice> S(4 * th);
-        bool sorted = file.sorted;
+        bool sorted = true;
         i64 here = 0;  // the place that the file has come to
+        auto order = [&](bool now) {
+            if (sorted && !now) each_of(th, th, [&](size_t w) { wait[w].later.any_order(); });
+            sorted = now;
+        };
+        auto collect = [&](auto& v) {
+            for (auto& s : v)
+                for (auto& x : s.out) out[x.first].push_back(std::move(x.second));
+        };
+        order(file.sorted);
         while (file.next()) {
             const size_t n = B.record.size();
             each_of(S.size(), th, [&](size_t s) {
@@ -704,170 +814,180 @@ class Reads {
                 }
                 S[s].mate.assign(S[s].read.size(), {});
             });
+            bool still = sorted;
             for (auto& s : S) {
                 if (s.from < 0) continue;
-                sorted &= s.sorted && s.from >= here, here = s.to;
+                still &= s.sorted && s.from >= here, here = s.to;
             }
-            each_of(th, th, [&](size_t w) { match(S, w, sorted); });
+            order(still);
+            each_of(th, th, [&](size_t w) { match(S, w, sorted, here, C[omp_get_thread_num()]); });
             each_of(S.size(), th, [&](size_t s) { build(S[s], C[omp_get_thread_num()]); });
-            each_of(th, th, [&](size_t w) { rest(S, w, sorted ? here : -1, C[omp_get_thread_num()]); });
-            for (auto& s : S)
-                for (auto& x : s.out) out[x.first].push_back(std::move(x.second));
-            for (auto& w : wait)
-                for (auto& x : w.out) out[x.first].push_back(std::move(x.second));
+            collect(S), collect(wait);
         }
-        each_of(th, th, [&](size_t w) { rest({}, w, INT64_MAX, C[omp_get_thread_num()]); });
-        for (auto& w : wait)
-            for (auto& x : w.out) out[x.first].push_back(std::move(x.second));
+        each_of(th, th, [&](size_t w) { close(wait[w], sorted, C[omp_get_thread_num()]); });
+        collect(wait);
         vector<Waiting>(th).swap(wait);
         for (auto& c : C) total.add(c);
         return out;
     }
 
   private:
-    // Mates find each other. In a sorted file one whose mate should have come before it is alone if this did not come
-    void match(vector<Slice>& S, int w, bool sorted) {
-        Waiting& W = wait[w];
-        for (int z = 0; z < (int)S.size(); ++z)
-            for (int i = 0; i < (int)S[z].read.size(); ++i) {
-                const Read& r = S[z].read[i];
-                if (!r.pair || part(r.name) != w) continue;
-                size_t k = W.first(r.name);
-                Mate& m = S[z].mate[i];
-                for (; W.slot[k].at != Waiting::FREE; k = W.next(k)) {
-                    auto& x = W.slot[k];
-                    if (x.name != r.name >> 32 || x.at == Waiting::GONE) continue;
-                    if (x.at & Waiting::HERE) {
-                        const auto& h = W.here[x.at & ~Waiting::HERE];
-                        const Read& o = S[h.first].read[h.second];
-                        if (o.name != r.name || o.second == r.second || o.chrom != r.chrom || o.at != r.next || o.next != r.at) continue;
-                        m.pile = &S[h.first], m.read = h.second;
-                        S[h.first].mate[h.second].read = Mate::LEAVES;
-                    } else {
-                        const u8* p = W.place(x.at);
-                        int at;
-                        memcpy(&at, p + 8, 4);
-                        if (Waiting::name(p) != r.name || (p[12] >> 1 & 1) == r.second || at != r.next) continue;
-                        const u8* q = p + 13;
-                        const int o_chrom = Coded::number(q);
-                        const int o_next = (int)((u32)at + (u32)Coded::number(q));
-                        if (o_chrom != r.chrom || o_next != r.at) continue;
-                        m.waited = p, --W.chunk[x.at / Waiting::SIZE].left;
-                    }
-                    W.leave(x);
-                    break;
-                }
-                if (m.pile || m.waited || (sorted && r.next < r.at)) continue;
-                m.read = Mate::WAITS;
-                if (4 * W.taken >= 3 * W.slot.size()) grow(S, W);
-                W.enter(r.name, Waiting::HERE | (u32)W.here.size());
-                W.here.push_back({z, i});
-            }
+    // Other alignments than the first ones have lists of their own, after those of all chromosomes
+    int list(int chrom, bool other) const { return chrom + other * (int)B.chrom.size(); }
+    Molecules& alone(Waiting& W, const Read& r) const {
+        Molecules& M = W.alone.emplace(list(r.chrom, r.other), Molecules((bool)cells)).first->second;
+        if (M.size() == Molecules::SPLIT) W.out.push_back({list(r.chrom, r.other), Coded(M)}), M.clear();
+        return M;
     }
-    static void grow(const vector<Slice>& S, Waiting& W) {
-        vector<typename Waiting::Slot> old;
-        old.swap(W.slot);
-        size_t size = 1 << 8;
-        while (size < 2 * W.waits + 2) size *= 2;
-        W.slot.resize(size);
-        W.taken = W.waits = 0;
-        for (auto& x : old) {
-            if (x.at == Waiting::FREE || x.at == Waiting::GONE) continue;
-            u64 name;
-            if (x.at & Waiting::HERE) {
-                const auto& h = W.here[x.at & ~Waiting::HERE];
-                name = S[h.first].read[h.second].name;
-            } else {
-                name = Waiting::name(W.place(x.at));
-            }
-            W.enter(name, x.at);
-        }
-    }
-    void build(Slice& s, Count& C) const {
-        Molecules one;
-        Pile pile;
-        for (size_t i = 0, j; i < s.read.size(); i = j) {
-            Molecules M(cells);
-            for (j = i; j < s.read.size() && s.read[j].chrom == s.read[i].chrom; ++j) {
-                const Read& r = s.read[j];
-                const Mate& m = s.mate[j];
-                if (m.waited)
-                    two(pile, open(m.waited, one, pile), s, r, M, C);
-                else if (m.pile)
-                    two(*m.pile, m.pile->read[m.read], s, r, M, C);
-                else if (m.read == Mate::ALONE)
-                    single(s, r, M, C);
-            }
-            if (M.size()) s.out.push_back({s.read[i].chrom, Coded(M)});
-        }
-    }
-    // Those that wait on are kept, and those whose mates should have come before this place are alone
-    void rest(const vector<Slice>& S, int w, i64 here, Count& C) {
-        Waiting& W = wait[w];
-        W.out.clear();
-        for (size_t k = 0; k < W.here.size(); ++k) {
-            const auto& h = W.here[k];
-            if (S[h.first].mate[h.second].read != Mate::WAITS) continue;
-            const Read& r = S[h.first].read[h.second];
-            keep(W.code, S[h.first], r, W.one);
-            W.find(r.name, Waiting::HERE | (u32)k).at = store(W, place(r.chrom, r.next));
-        }
-        W.here.clear();
-        for (int k = 0; k < (int)W.chunk.size(); ++k) {
-            auto& x = W.chunk[k];
-            const bool late = x.last < here;
-            if (!x.byte || (x.left && !late && (k == W.open || 4 * x.left >= x.all))) continue;
-            // of a chunk of which little is left, the rest moves on
-            const std::unique_ptr<u8[]> byte = std::move(x.byte);
-            const int used = x.used;
-            int left = x.left;
-            if (k == W.open) W.open = -1;
-            const u8* p = byte.get();
-            for (int at = 0; left && at < used;) {
-                const int n = p[at] | p[at + 1] << 8;
-                const u64 name = Waiting::name(p + at + 2);
-                size_t z = W.first(name);
-                const u32 me = (u32)k * Waiting::SIZE + at + 2;
-                while (W.slot[z].at != me && W.slot[z].at != Waiting::FREE) z = W.next(z);
-                if (W.slot[z].at == me) {
-                    --left;
-                    const Read r = open(p + at + 2, W.one);
-                    if (place(r.chrom, r.next) < here) {
-                        Pile P;
-                        const Read q = open(p + at + 2, W.one, P);
-                        single(P, q, W.alone.emplace(r.chrom, Molecules(cells)).first->second, C);
-                        W.leave(W.slot[z]);
-                    } else {
-                        W.code.assign(p + at + 2, p + at + n);
-                        W.slot[z].at = store(W, place(r.chrom, r.next));
-                    }
-                }
-                at += n;
-            }
-            auto& y = W.chunk[k];  // others may have been added
-            y.used = y.all = y.left = 0, y.last = -1;
-            W.empty.push_back(k);
-        }
+    void leave(Waiting& W) const {
         for (auto& x : W.alone)
             if (x.second.size()) W.out.push_back({x.first, Coded(x.second)});
         W.alone.clear();
     }
-    static u32 store(Waiting& W, i64 mate) {  // the coded read; its length goes before it
-        const int n = W.code.size() + 2;
-        if (n > 0xffff) fail("a read with too many introns");
-        if (W.open < 0 || W.chunk[W.open].used + n > Waiting::SIZE) {
-            if (W.empty.empty()) W.empty.push_back(W.chunk.size()), W.chunk.emplace_back();
-            W.open = W.empty.back(), W.empty.pop_back();
-            if ((size_t)W.open * Waiting::SIZE >= Waiting::HERE) fail("too many reads wait for their mates");
-            W.chunk[W.open].byte.reset(new u8[Waiting::SIZE]);
+    // Puts those together that have come with their mates; the others are alone. A read can have several alignments at one
+    // place: then the mates go together by what these are, not by which came first
+    void together(Waiting& W, Count& C) const {
+        Count none;
+        auto byte = [&](const Come& x) { return &W.bytes[x.at]; };
+        struct Same {  // of both mates
+            u64 name;
+            int chrom;
+            array<int, 2> at;
+            bool second;
+            auto tie() const { return std::tie(name, chrom, at); }
+        };
+        auto same = [&](const Come& x) {
+            const u8* p = byte(x);
+            const Read r = head(p);
+            return Same{r.name, r.chrom, {r.second ? r.next : r.at, r.second ? r.at : r.next}, r.second};
+        };
+        auto put = [&](const Come& x, const Come* y) {
+            const Read r = open(byte(x), W.one, W.pile);
+            Count& c = r.other ? none : C;
+            if (!y) return single(W.pile, r, alone(W, r), c);
+            const Read q = open(byte(*y), W.one, W.other);
+            two(W.pile, r, W.other, q, alone(W, r), c);
+        };
+        auto& v = W.come;
+        std::sort(v.begin(), v.end(), [](const Come& a, const Come& b) { return std::tie(a.key, a.at) < std::tie(b.key, b.at); });
+        for (size_t i = 0, j; i < v.size(); i = j) {
+            for (j = i + 1; j < v.size() && v[j].key == v[i].key; ++j) {}
+            if (j - i > 2)
+                std::sort(&v[i], &v[i] + (j - i), [&](const Come& a, const Come& b) {
+                    const Same s = same(a), t = same(b);
+                    if (s.tie() != t.tie()) return s.tie() < t.tie();
+                    return s.second != t.second ? t.second : std::lexicographical_compare(byte(a), byte(a) + a.size, byte(b), byte(b) + b.size);
+                });
+            for (size_t a = i, c; a < j; a = c) {
+                const Same s = same(v[a]);
+                size_t b = a;  // the first one of the other mates
+                for (c = a; c < j; ++c) {
+                    const Same t = same(v[c]);
+                    if (t.tie() != s.tie()) break;
+                    b += t.second == s.second;
+                }
+                for (size_t k = 0; k < std::max(b - a, c - b); ++k) k < b - a ? put(v[a + k], b + k < c ? &v[b + k] : nullptr) : put(v[b + k], nullptr);
+            }
         }
-        auto& x = W.chunk[W.open];
-        u8* p = &x.byte[x.used];
-        p[0] = n & 255, p[1] = n >> 8;
-        memcpy(p + 2, W.code.data(), W.code.size());
-        const u32 at = (u32)W.open * Waiting::SIZE + x.used + 2;
-        x.used += n, ++x.all, ++x.left, x.last = std::max(x.last, mate);
-        return at;
+        v.clear(), W.bytes.clear();
+    }
+    void come(Waiting& W, const Read& r, const u8* p, size_t bytes) const {
+        W.come.push_back({key(r), (u32)bytes, W.bytes.size()}), W.bytes.insert(W.bytes.end(), p, p + bytes);
+    }
+    // Those of the present batch find their mates among those that waited for this place, or in the batch itself. If the
+    // file is sorted, one whose mate should have come is alone; the others wait. Other alignments than the first one of a
+    // read wait till all that lie at both places have come
+    void match(vector<Slice>& S, int w, bool sorted, i64 here, Count& C) {
+        Waiting& W = wait[w];
+        W.out.clear(), W.ask.clear(), W.mate.clear(), W.found.clear();
+        for (int z = 0; z < (int)S.size(); ++z)
+            for (int i = 0; i < (int)S[z].read.size(); ++i)
+                if (S[z].read[i].pair && part(S[z].read[i].name) == w) W.ask.push_back({z, i});
+        auto read = [&](u32 k) -> const Read& { return S[W.ask[k].first].read[W.ask[k].second]; };
+        auto mate = [&](u32 k) -> Mate& { return S[W.ask[k].first].mate[W.ask[k].second]; };
+        const size_t mask = std::bit_ceil(2 * W.ask.size() + 1) - 1;
+        W.slot.assign(mask + 1, {0, 0});
+        // the first one of the batch, up to one of them, that is the mate of a read and has none: its number from 1 on
+        auto find = [&](const Read& r, u32 before) {
+            const u32 x = key(r);
+            for (size_t z = x & mask; const u32 k = W.slot[z].second; z = (z + 1) & mask)
+                if (W.slot[z].first == x && k <= before && mate(k - 1).read == Mate::ALONE && mates(read(k - 1), r)) return k;
+            return 0u;
+        };
+        const u32 n = W.ask.size();
+        for (u32 k = 0; k < n; ++k) {
+            if (read(k).other) continue;
+            const u32 x = key(read(k));
+            size_t z = x & mask;
+            while (W.slot[z].second) z = (z + 1) & mask;
+            W.slot[z] = {x, k + 1};
+        }
+        if (sorted)
+            W.later.take(here, [&](const u8* p, size_t bytes) {
+                const u8* q = p;
+                const Read r = head(q);
+                if (r.other && both(r) < here) {
+                    come(W, r, p, bytes);
+                } else if (const u32 k = r.other ? 0 : find(r, n)) {
+                    mate(k - 1).read = Mate::WAITED, W.mate.push_back({k - 1, W.found.size()}), W.found.insert(W.found.end(), p, p + bytes);
+                } else if (both(r) < here) {
+                    const Read x = open(p, W.one, W.pile);
+                    single(W.pile, x, alone(W, x), C);
+                } else {
+                    W.later.add(p, bytes);
+                }
+            });
+        for (auto& x : W.mate) mate(x.first).waited = &W.found[x.second];
+        for (u32 k = 0; k < n; ++k) {
+            Mate& m = mate(k);
+            if (m.read != Mate::ALONE || read(k).other) continue;
+            if (const u32 j = find(read(k), k)) {
+                m.pile = &S[W.ask[j - 1].first], m.read = W.ask[j - 1].second, mate(j - 1).read = Mate::LEAVES;
+            }
+        }
+        for (u32 k = 0; k < n; ++k) {
+            const Read& r = read(k);
+            Mate& m = mate(k);
+            const bool now = sorted && both(r) < here;
+            if (m.read != Mate::ALONE || (now && !r.other)) continue;
+            m.read = Mate::WAITS, keep(W.code, S[W.ask[k].first], r, W.one);
+            now ? come(W, r, W.code.data(), W.code.size()) : W.later.add(W.code.data(), W.code.size());
+        }
+        together(W, C), leave(W);
+    }
+    // At the end of the file
+    void close(Waiting& W, bool sorted, Count& C) const {
+        W.out.clear();
+        for (u64 part = sorted ? Later::END : 0; part == Later::END || part < Later::PARTS; ++part) {
+            W.later.take(part, [&](const u8* p, size_t bytes) {
+                const u8* q = p;
+                come(W, head(q), p, bytes);
+            });
+            together(W, C);
+            if (sorted) break;
+        }
+        leave(W);
+    }
+    void build(Slice& s, Count& C) const {
+        Molecules one, M[2] = {Molecules((bool)cells), Molecules((bool)cells)};
+        Count none;
+        Pile pile;
+        for (size_t i = 0, j; i < s.read.size(); i = j) {
+            for (j = i; j < s.read.size() && s.read[j].chrom == s.read[i].chrom; ++j) {
+                const Read& r = s.read[j];
+                const Mate& m = s.mate[j];
+                Molecules& to = M[r.other];
+                Count& count = r.other ? none : C;
+                if (m.waited)
+                    two(pile, open(m.waited, one, pile), s, r, to, count);
+                else if (m.pile)
+                    two(*m.pile, m.pile->read[m.read], s, r, to, count);
+                else if (m.read == Mate::ALONE)
+                    single(s, r, to, count);
+            }
+            for (int k : {0, 1})
+                if (M[k].size()) s.out.push_back({list(s.read[i].chrom, k), Coded(M[k])}), M[k].clear();
+        }
     }
 };
 

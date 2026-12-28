@@ -227,13 +227,46 @@ class Learner_ {
             if (close) break;
         }
     }
-    // The next tree of the models of one division, which differ only in what is held out
+    // The next tree of the models of one division, which differ only in what is held out: first the sums of the gradients of
+    // all four at once, of so many examples at a time, and then each model grows its own. The last one to end goes on
     struct Turn {
+        struct alignas(32) Four {
+            i64 v[FOLDS] = {};
+        };
+        vector<vector<Four>> part;
         array<Hist, FOLDS> sum;    // of the gradients, by bin
-        std::atomic<int> left{0};  // models that have not grown it yet
+        std::atomic<int> left{0};  // parts, or models, that are not done yet
     };
-    void turn(int w, int trees, Turn* t) {  // and those after it: the last model to grow this one starts the next
-        sums(w, t->sum);
+    void turn(int w, int trees, Turn* t) {  // and those after it
+        static constexpr int MANY = 1 << 14;
+        const int n = X.way[w].row.size(), parts = n / MANY + 1;
+        t->part.resize(parts), t->left = parts;
+        for (int p = 0; p < parts; ++p)
+#pragma omp task firstprivate(w, p, parts, n, trees, t)
+        {
+            sums(w, (i64)n * p / parts, (i64)n * (p + 1) / parts, t->part[p]);
+            if (!--t->left) grow(w, trees, t);
+        }
+    }
+    void sums(int w, int from, int to, vector<typename Turn::Four>& sum) const {
+        const Way& W = X.way[w];
+        const Model* m = &model[w * FOLDS];
+        sum.assign(M * BINS, {});
+        for (int i = from; i < to; ++i) {
+            typename Turn::Four g;
+            for (int k = 0; k < FOLDS; ++k) g.v[k] = wide(m[k].g[i]);
+            for (int f = 0; f < M; ++f) {
+                auto& s = sum[f * BINS + W.row[i][f]];
+                for (int k = 0; k < FOLDS; ++k) s.v[k] += g.v[k];
+            }
+        }
+    }
+    void grow(int w, int trees, Turn* t) {
+        for (int k = 0; k < FOLDS; ++k) {
+            t->sum[k].fill(0);
+            for (auto& s : t->part)
+                for (int b = 0; b < M * BINS; ++b) t->sum[k][b] += s[b].v[k];
+        }
         t->left = FOLDS;
         for (int k = 0; k < FOLDS; ++k)
 #pragma omp task firstprivate(w, k, trees, t)
@@ -241,24 +274,6 @@ class Learner_ {
             grow(w * FOLDS + k, t->sum[k]);
             if (!--t->left && trees > 1) turn(w, trees - 1, t);
         }
-    }
-    void sums(int w, array<Hist, FOLDS>& h) const {  // of all models at once
-        struct alignas(32) Four {
-            i64 v[FOLDS] = {};
-        };
-        const Way& W = X.way[w];
-        const Model* m = &model[w * FOLDS];
-        vector<Four> sum(M * BINS);
-        for (int i = 0; i < (int)W.row.size(); ++i) {
-            Four g;
-            for (int k = 0; k < FOLDS; ++k) g.v[k] = wide(m[k].g[i]);
-            for (int f = 0; f < M; ++f) {
-                Four& s = sum[f * BINS + W.row[i][f]];
-                for (int k = 0; k < FOLDS; ++k) s.v[k] += g.v[k];
-            }
-        }
-        for (int k = 0; k < FOLDS; ++k)
-            for (int b = 0; b < M * BINS; ++b) h[k][b] = sum[b].v[k];
     }
     struct Rows {  // what a thread keeps from one tree to the next
         vector<int> row, other;
@@ -417,10 +432,11 @@ class Learner_ {
         vector<Turn> turns(ways);
         double before = 0, least = 0;
         for (int round = 0; round < MOST && round < trees + PATIENCE;) {
-            if (answers(round)) ask();
+            const bool fresh = answers(round);
+            if (fresh) ask();
 #pragma omp parallel for schedule(dynamic, 1) num_threads(th)
             for (int k = 0; k < FOLDS * ways; ++k) model[k].loss.resize(round), model[k].loss.push_back(held_out(k)), gradients(k);
-            double here = all(round);  // these answers are new: how much better do the next trees do?
+            double here = all(fresh ? round : trees);  // to new answers the trees so far may be no good
             if (!round) before = here;
             const int to = round + STEP;
 #pragma omp parallel num_threads(th)

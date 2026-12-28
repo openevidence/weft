@@ -88,23 +88,29 @@ class Plain {
         size_t hills = 0;
     };
     struct Middles {  // of molecules without introns, twice their places, as far as they are needed
-        vector<pair<int, u32>> v;
-        size_t sorted = 0;      // so many of them are
-        vector<double> before;  // how many lie before each
-        void add(int at, u32 n) { v.push_back({at, n}); }
+        struct One {
+            int at;
+            u32 n;
+            double bases;  // of all of these
+            bool operator<(const One& x) const { return std::tie(at, n) < std::tie(x.at, x.n); }
+        };
+        vector<One> v;
+        size_t sorted = 0;                 // so many of them are
+        vector<array<double, 2>> before;  // how many lie before each, and their bases
+        void add(int at, u32 n, int length) { v.push_back({at, n, (double)n * length}); }
         void sort() {
             std::sort(v.begin() + sorted, v.end());
             std::inplace_merge(v.begin(), v.begin() + sorted, v.end());
             sorted = v.size();
-            before.assign(v.size() + 1, 0);
-            for (size_t i = 0; i < v.size(); ++i) before[i + 1] = before[i] + v[i].second;
+            before.assign(v.size() + 1, {0, 0});
+            for (size_t i = 0; i < v.size(); ++i) before[i + 1] = {before[i][0] + v[i].n, before[i][1] + v[i].bases};
         }
-        double up(int at) const {
-            return before[std::lower_bound(v.begin(), v.end(), pair<int, u32>(at, 0)) - v.begin()];
+        const array<double, 2>& up(int at) const {
+            return before[std::lower_bound(v.begin(), v.end(), One{at, 0, 0}) - v.begin()];
         }
         void forget(int at) {
-            auto gone = [&](const pair<int, u32>& x) {
-                return x.first < at;
+            auto gone = [&](const One& x) {
+                return x.at < at;
             };
             const size_t n = std::count_if(v.begin(), v.begin() + sorted, gone);
             v.erase(std::remove_if(v.begin(), v.end(), gone), v.end());
@@ -117,8 +123,16 @@ class Plain {
         vector<pair<int, double>> share;  // splice sites, and which share of the molecules there is spliced
     };
 
-    // The hills of a covered stretch up to hi, given as runs
-    vector<Block> hills(const vector<Run>& r, int hi) const {
+    // The hills of a covered stretch up to hi, given as runs. None is shorter than its molecules are on average
+    vector<Block> hills(const Track& T, const vector<Run>& r, int hi) const {
+        auto small = [&](int from, int to) {
+            double n[2], bases[2];
+            for (int k : {0, 1}) {
+                const auto &a = T.own[k].up(2 * from), &b = T.own[k].up(2 * to);
+                n[k] = b[0] - a[0], bases[k] = b[1] - a[1];
+            }
+            return to - from < (n[1] > 0 ? (n[0] * S.fragment + bases[1]) / (n[0] + n[1]) : S.fragment);
+        };
         struct Open {
             int level, from, kids;
             double own, best;  // what it holds as a whole since two hills met in it, and at most
@@ -135,19 +149,20 @@ class Plain {
                 Open& o = open.back();
                 const int below = open.size() > 1 ? open[open.size() - 2].level : -1, down = std::max(k, below),
                           l = x - o.from;
-                if (l < S.fragment) {
+                const bool less = small(o.from, x);
+                if (less) {
                     h.resize(o.base), o.own = o.best = 0;
                 } else {
                     o.own += (double)l * (o.level - down);
                     if (o.own >= o.best) h.resize(o.base), h.push_back({o.from, x}), o.best = o.own;
                 }
                 if (down >= 0 && down > below) {
-                    o.level = down, o.kids = l >= S.fragment;  // it is the first in what it is a part of from here on
+                    o.level = down, o.kids = !less;  // it is the first in what it is a part of from here on
                     continue;
                 }
                 const Open c = o;
                 open.pop_back();
-                if (down < 0 || l < S.fragment) continue;
+                if (down < 0 || less) continue;
                 Open& p = open.back();
                 if (!p.kids++)
                     p.own = c.own, p.best = c.best;
@@ -234,7 +249,7 @@ class Plain {
     double again(const Track& T, const vector<Run>& r, int hi, Block b, double* n) const {
         for (int k : {0, 1}) {
             auto before = [&](int x) {  // one at the border counts half
-                return (T.own[k].up(2 * x) + T.own[k].up(2 * x + 1)) / 2;
+                return (T.own[k].up(2 * x)[0] + T.own[k].up(2 * x + 1)[0]) / 2;
             };
             n[k] = before(b.second) - before(b.first);
         }
@@ -248,9 +263,9 @@ class Plain {
     // A covered stretch between two places where the coverage begins or ends (0), most exons end or begin while others
     // go on (1), or its own exon begins or ends (2). A hill that belongs to an exon is no gene of its own
     void stretch(Track& T, const vector<Run>& r, int hi, int begin, int end, Found& o) const {
-        const vector<Block> h = hills(r, hi);
-        if (h.empty()) return;
         for (auto& x : T.own) x.sort();
+        const vector<Block> h = hills(T, r, hi);
+        if (h.empty()) return;
         const bool left = begin + (h[0].first == r[0].at) > 1, right = end + (h.back().second == hi) > 1;
         double n[2];
         struct Part {
@@ -301,7 +316,7 @@ class Plain {
             const Block *b = M[i], *end = b + M.blocks(i), *cut = b + M.cut[i];
             const int n = M.copies[i];
             const bool near = cut < end && cut->first - cut[-1].second < S.longest;
-            if (own && M.plain(i)) T.own[M.whole(i)].add(b->first + end[-1].second, n);
+            if (own && M.plain(i)) T.own[M.whole(i)].add(b->first + end[-1].second, n, end[-1].second - b->first);
             for (; b < end; ++b) {
                 const int from = b->first;
                 if (near && b + 1 == cut) ++b;

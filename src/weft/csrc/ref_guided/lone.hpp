@@ -178,7 +178,8 @@ class Lone {
         size_t many = 0;
         for (size_t i = 0; i < X.size(); ++i)
             if (asked[i].known) {
-                const double d = doubt(*X[i].second), p = S.lasting * ((1 - d) * law.after(real[i], asked[i]) + d * real[i]);
+                const Place& a = *X[i].second;
+                const double d = doubt(a), p = S.lasting(a.seen.bases / (double)(a.hi - a.lo)) * ((1 - d) * law.after(real[i], asked[i]) + d * real[i]);
                 there += p, ++many;
                 if (p > 0) found.push_back({p, X[i].first, X[i].second});
             }

@@ -9,11 +9,14 @@
 #include "frames.hpp"
 #include "learn.hpp"
 #include "lone.hpp"
+#include "partly.hpp"
 #include "paths.hpp"
 #include "plain.hpp"
+#include "sides.hpp"
 #include "slips.hpp"
 #include "taught.hpp"
 #include "umis.hpp"
+#include "unfinished.hpp"
 
 namespace weft::rg {
 
@@ -60,10 +63,7 @@ static void loci(Exons& E, Fn fn) {
     }
     E.P = Paths();
     for (size_t k = 0; k < nodes.size(); ++k) {
-        vector<array<float, 2>> inside;
-        if (!E.inside.empty())
-            for (int i : nodes[k]) inside.push_back(i < 0 ? array<float, 2>{0, 0} : E.inside[i]);
-        Locus L(E, std::move(nodes[k]), std::move(P[k]), std::move(inside));
+        Locus L(E, std::move(nodes[k]), std::move(P[k]));
         L.solve();
         fn(L);
     }
@@ -106,7 +106,7 @@ struct Shown {
             LOG("exon graphs");
             vector<Exons::Stretch> x;
             for (auto& y : v) x.insert(x.end(), y.begin(), y.end()), vector<Exons::Stretch>().swap(y);
-            borders.learn(x, S.length, cf.th);
+            borders.learn(x, S.piece, cf.th);
         }
         // and from whole molecules about the ends of transcripts
         if (S.whole) {
@@ -142,9 +142,6 @@ struct Shown {
                     });
                     h.close();
                 }
-            },
-            [&](int g) {
-                if (!S.cells) vector<Coded>().swap(S.segment[g].part);  // cells are looked at in the end
             });
         // They lie between what is gone by now: copies lie close together
         for (auto& v : G) v = vector<Gene>(v);
@@ -266,34 +263,40 @@ static void learn(const vector<Transcript*>& T, Shown& W, const Sample& S, int t
 // The set that agrees best with another sample, in its transcripts and in its introns: as many of the likeliest ones as
 // make the product of both expected F1 largest. Where nothing can be found again every set agrees badly, so what is
 // reported must also be right more often than wrong. There one molecule is as likely a mistake as not, and every further
-// one halves that. Beside an annotation the question is which transcripts are real, and only they are asked
-static void choose(vector<Transcript*>& T, Shown& W, bool annotated) {
+// one halves that. Beside an annotation the question is which transcripts are real, and only they are asked; those that
+// are shown in part are some of the hidden ones
+static void choose(vector<Transcript*>& T, vector<Partial>& part, Shown& W, bool annotated) {
     std::stable_sort(T.begin(), T.end(), [](const Transcript* a, const Transcript* b) {
         return a->p != b->p ? a->p > b->p : a->depth > b->depth;
     });
-    Sum shown[2], hidden[2];  // in the other sample: transcripts and introns; hidden: those that this one does not show
+    std::stable_sort(part.begin(), part.end(), [](const Partial& a, const Partial& b) { return a.p > b.p; });
+    Sum shown[2], hidden[2], partly;  // in the other sample: transcripts and introns; hidden: those that this one does not show
     for (auto* t : T) shown[0] += t->p, hidden[0] += t->p * unseen(t->own(), std::exp((double)t->x[evidence::AROUND]));
+    for (auto& q : part) partly += q.p;
     for (auto& v : W.G)
         for (auto& g : v)
             for (auto& x : g.spliced) shown[1] += x.p, hidden[1] += x.p * unseen(x.n, std::max(1.0f, x.depth));
-    const double real[2] = {shown[0] + hidden[0], shown[1] + hidden[1]};
+    const double real[2] = {shown[0] + std::max((double)hidden[0], (double)partly), shown[1] + hidden[1]};
     double right[2] = {0, 0}, n[2] = {0, 0}, best[2] = {0, 0}, sure = 0;
-    size_t many = 0;
-    for (auto* t : T) {
-        right[0] += t->p, ++n[0], sure += t->p;
-        t->home->introns(*t, [&](Gene::Spliced& x) {
-            if (!x.told) x.told = true, right[1] += x.p, ++n[1], sure += x.p * x.sure;
-        });
+    size_t many = 0, others = 0;
+    for (size_t i = 0, k = 0; i < T.size() || k < part.size();) {
+        Transcript* t = i < T.size() && (k == part.size() || T[i]->p >= part[k].p) ? T[i++] : nullptr;
+        const float p = t ? t->p : part[k++].p;
+        right[0] += p, ++n[0], sure += p;
+        if (t)
+            t->home->introns(*t, [&](Gene::Spliced& x) {
+                if (!x.told) x.told = true, right[1] += x.p, ++n[1], sure += x.p * x.sure;
+            });
         if (2 * sure <= n[0] + n[1]) break;
         const double f[2] = {2 * right[0] / (n[0] + real[0]), 2 * right[1] / (n[1] + real[1])};
-        if (annotated ? f[0] > best[0] : f[0] * f[1] > best[0] * best[1]) best[0] = f[0], best[1] = f[1], many = n[0];
+        if (annotated ? f[0] > best[0] : f[0] * f[1] > best[0] * best[1]) best[0] = f[0], best[1] = f[1], many = i, others = k;
     }
-    T.resize(many);
-    for (auto* t : T) t->reported = true;
+    T.resize(many), part.resize(others);
     LOG("another sample shows %.0f transcripts and %.0f introns that this one shows, and %.0f and %.0f others",
-        (double)shown[0], (double)shown[1], (double)hidden[0], (double)hidden[1]);
-    LOG("%zu transcripts reported, all with a probability of at least %.3f; expected agreement %.3f, of the introns %.3f",
-        many, many ? T.back()->p : 0, best[0], best[1]);
+        (double)shown[0], (double)shown[1], real[0] - shown[0], (double)hidden[1]);
+    const float least = std::min(many ? T.back()->p : 1, others ? part.back().p : 1);
+    LOG("%zu transcripts reported, %zu of them shown in part, all with a probability of at least %.3f; expected agreement %.3f, of "
+        "the introns %.3f", many + others, others, least, best[0], best[1]);
 }
 
 struct Request {
@@ -323,6 +326,7 @@ static int assemble(const Request& R, const Cfg& cf) {
     Plain(S, cf.th);
     if (!S.guide.empty()) Lone::find(S, cf.th);
     tidy();
+    each_of(S.segment.size(), cf.th, [&](size_t g) { Sides::tell(S.segment[g], cf.D, S.size[S.segment[g].chrom], S.cells != nullptr); });
     Shown W(cf, S);
     tidy();
     vector<Transcript*> T;
@@ -333,69 +337,50 @@ static int assemble(const Request& R, const Cfg& cf) {
             g.number = genes++;
         }
     learn(T, W, S, cf.th);
-    // Of the molecules that keep an intron as many are unfinished as one of this library keeps on average
-    double kept = 0, places = 0;
+    vector<const Gene*> all;
     for (auto& v : W.G)
-        for (auto& g : v) kept += g.unfinished[0], places += g.unfinished[1];
-    const double unfinished = places ? kept / places : 0;
-    LOG("for every molecule that is spliced at a site %.4f are not, on average", unfinished);
+        for (auto& g : v) all.push_back(&g);
+    const Unfinished unfinished(all);
     for (auto* t : T) {
         const double again = t->p, doublings = std::max(1.0, DOUBLINGS - t->x[evidence::AROUND] / std::log(2.0));
         // the other half misses n molecules with probability 2^-n, though the transcript is real; and an equal sample
         // shows the same mistakes again
+        const double finished = unfinished.finished(*t);
         for (float* p : {&t->p, &t->blind}) {
             *p = std::min(1.0, *p / (1 - std::exp2(-0.5 - std::max(1.0, t->own()))));
-            *p *= t->real * std::max(0.0, 1 - unfinished * t->kept);
+            *p *= t->real * finished;
         }
         // One of the annotation is real, and what keeps its introns is no unfinished molecule. It is in the sample if it
         // shows itself in one of the doublings to come, each of which does so as often as another half
         if (t->known()) t->p = t->real * (1 - std::pow(1 - again, doublings));
     }
-    // None of its molecules has all its introns: they are all broken, or it is made up of parts of others. How often
-    // molecules are not broken there is what the library makes expect, which weighs as much as one, and what others show
-    for (auto* t : T) {
-        if (t->full > 0 || !(t->whole > 0)) continue;
-        const Block first = t->exon(0), last = t->exon(-1);
-        const double whole = W.ends.unbroken(t->length - (first.second - first.first), t->length - (last.second - last.first)),
-                     yes = whole + t->others[0], no = 1 - whole + std::max(0.0f, t->others[1] - t->others[0]),
-                     q = std::exp(log_gamma(no + t->whole) - log_gamma(no) + log_gamma(yes + no) - log_gamma(yes + no + t->whole));
-        for (float* p : {&t->p, &t->blind}) *p = q > 0 ? *p * q / (*p * q + 1 - *p) : 0;
-    }
     if (!R.genome.empty() && !T.empty()) Frames::judge(T, S, cf.th);
     if (!S.guide.empty()) Taught::judge(T, S, cf.th);
-    auto lines = [&](vector<Line>&& v) {
+    for (auto* t : T)
+        t->length += t->lo - t->said[0] + t->said[1] - t->hi, t->lo = t->said[0], t->hi = t->said[1];
+    vector<Partial> part;
+    if (!S.guide.empty()) part = Partly::find(S, T, W.ends, cf);
+    auto lines = [&](double least) {
+        vector<Line> v = single(S, least);
         for (auto* t : T) v.emplace_back(t);
-        return Lines(S, std::move(v));
+        for (auto& q : part) v.emplace_back(S.segment[q.segment], q);
+        name(v);
+        return v;
     };
-    if (!R.every.empty()) write(R.every, "", S, lines(single(S, T, 0)));
-    choose(T, W, !S.guide.empty());
-    vector<Line> alone = single(S, T, 0.5);
-    // fragments and whole molecules are taken from the sample at different rates: how different is found in turns
-    double place = 1, whole = 0;
-    for (int round = 0; round < 5; ++round) {
-        Yield y;
-        vector<Yield> v(W.n);
-        each_of(W.n, cf.th, [&](size_t j) {
-            for (auto& g : W.G[j]) v[j] += g.share(S, place, whole);
-        });
-        for (auto& x : v) y += x;
-        for (auto& t : alone) y += share(S, t.first.second - t.first.first, t.alone->n, place, whole, t.rate, t.cov);
-        if (!(y.whole > 0) || !place) break;
-        if (y.fragments > 0)
-            whole = y.whole / y.fragments * y.places / y.rate;
-        else
-            place = 0, whole = 1;
+    if (!R.every.empty()) write(R.every, "", S, Lines(S, lines(0)));
+    choose(T, part, W, !S.guide.empty());
+    vector<Line> v = lines(0.5);
+    {  // the other genes are not needed any more
+        std::unordered_set<const Gene*> reported;
+        for (auto* t : T) reported.insert(t->home);
+        for (auto& genes : W.G)
+            for (auto& g : genes)
+                if (!reported.count(&g)) g = Gene();
+        tidy();
     }
-    T.erase(std::remove_if(T.begin(), T.end(), [](const Transcript* t) { return !t->reported; }), T.end());
-    LOG("%zu of them get molecules when these are divided", T.size());
-    if (cf.umis && S.cells->name.size() > 1) {
-        vector<Line> spliced;
-        for (auto* t : T) spliced.emplace_back(t);
-        Together::phase(S, spliced, cf.th);
-        T.clear();
-        alone.insert(alone.end(), std::make_move_iterator(spliced.begin()), std::make_move_iterator(spliced.end()));
-    }
-    const Lines L = lines(std::move(alone));
+    Amounts::divide(S, W.ends, v, cf);
+    if (cf.umis && S.cells->name.size() > 1) Together::phase(S, v, cf.th);
+    const Lines L(S, std::move(v));
     write(R.out, R.sequences, S, L);
     if (!R.matrix.empty()) Matrix::write(R.matrix, S, L, cf.D, cf.th);
     LOG("done");

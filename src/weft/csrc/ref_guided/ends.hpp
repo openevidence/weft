@@ -105,10 +105,6 @@ class Ends {
   public:
     // chance that a molecule begins (0), or ends (1), within so many bases because it is broken
     double breaks(int side, double bases) const { return -std::expm1(-std::exp(law[side].rate) * bases); }
-    // chance that a molecule is not broken on so many bases before its end, and after its beginning
-    double unbroken(double before, double after) const {
-        return std::exp(-std::exp(law[0].rate) * before - std::exp(law[1].rate) * after);
-    }
     double odds(const Count& x, const Sample& S) const {
         const Law& l = law[x.side];
         if (x.known) return l.use + l.in_use(x) - l.by_chance(x);

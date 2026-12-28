@@ -584,7 +584,7 @@ def test_lr_bimodal_clean1pct_noisy7pct_lex_kw_rescue():
                 cur.append(ln.strip())
         if cur:
             contigs.append("".join(cur))
-        assert len(contigs) >= 195, f"Expected ~200 contigs (180 clean + 20 noisy), got {len(contigs)}"
+        assert len(contigs) >= 195, f"Expected ~200 contigs (140 clean + 60 noisy), got {len(contigs)}"
         tr = str.maketrans("ACGT", "TGCA")
         kmers = set()
         for c in contigs:

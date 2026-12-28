@@ -8,12 +8,10 @@ class Taught {
     // The evidence for a transcript, and what the rest of the annotation says about it
     enum { ODDS = evidence::N, KEPT, WHOLE, FULL, INTRONS, SITES, BEFORE, AFTER, START, STOP, N };
     typedef array<Short, N> Known;
-    static constexpr int SORTS = 4;
-    static vector<Block> introns(const Transcript& t) {  // in the direction of transcription
-        vector<Block> in(t.runs - 1);
-        for (int k = 0; k + 1 < t.runs; ++k) in[k] = {t.exon(k).second, t.exon(k + 1).first};
-        return in;
-    }
+    // Sorts of them: no other one of the annotation has an intron of it; others have all; they have all its splice sites; or
+    // not all. Some of the second sort only combine in another way what two of the annotation have, and these explain all
+    // their molecules. That does not show that the annotation lacks such ones: the share of the last sort counts
+    enum { ALONE, SEEN, SITED, OTHER, SORTS, EXPLAINED = SORTS, WITHIN, LINES };
     static Known look(const Guide& G, const Transcript& t) {
         Known x;
         std::copy(t.x.begin(), t.x.end(), x.begin());
@@ -26,6 +24,8 @@ class Taught {
         x[START] = lg(o.far[0]), x[STOP] = lg(o.far[1]);
         return x;
     }
+    // Classes of a number, from 1 on: small ones are told apart, large ones by how large they are
+    static u8 size(double n) { return n < 1 ? 1 : std::min(Held::SIZES - 1, 2 + (int)(2 * std::log2(n))); }
     // Broken molecules leave parts of the transcripts that are there: those without some of the first introns, or of the
     // last ones. How large a share of these the annotation holds can be counted, by the number of their introns: at those
     // of its transcripts that the molecules suggest
@@ -80,21 +80,37 @@ class Taught {
                 const int introns = T[i]->runs - 1;
                 const Gene& g = *T[i]->home;
                 const auto m = most.find(&g);
-                // Its sort: no other one has an intron of it; others have all; they have all its splice sites; or not all.
-                // Some of the second sort only combine in another way what two of the annotation have, and these explain all
-                // their molecules. That does not show that the annotation lacks such ones: the share of the last sort counts
-                enum { ALONE, SEEN, SITED, OTHER, EXPLAINED };
                 const int sort = x[i][INTRONS] == introns ? ALONE
                                  : x[i][INTRONS] > 0      ? (x[i][SITES] > 0 ? OTHER : SITED)
                                                           : (T[i]->needed < 0.5 ? EXPLAINED : SEEN);
                 const bool less = m != most.end() && T[i]->x[evidence::TAKES] < m->second,  // than the main one there
-                           within = x[i][BEFORE] + x[i][AFTER] > 0;
+                           within = x[i][BEFORE] + x[i][AFTER] > 0, keeps = x[i][KEPT] > 0;
+                const u8 line = within ? WITHIN : sort;
                 asked[i] = {T[i]->known(), (u8)(std::min<int>(sort, OTHER) + SORTS * less), within,
-                            left[std::min(introns, (int)left.size() - 1)], (u8)(within ? EXPLAINED + 1 : sort)};
+                            left[std::min(introns, (int)left.size() - 1)],
+                            (u8)(keeps ? 2 * LINES + less : line + LINES * less)};
+                asked[i].odds = x[i][ODDS];
+                auto& like = asked[i].like;
+                if (sort == ALONE) like[0] = size(introns), like[1] = size(T[i]->frame);
+                if (sort == SITED || sort == OTHER) like[2] = size(x[i][INTRONS]);
+                if (sort == OTHER) like[3] = size(x[i][SITES]);
+                if (sort == SEEN) like[4] = 1 + keeps;
                 parts[i] = g.strand ? part(S.chrom[g.chrom], S.size[g.chrom], -T[i]->hi, -T[i]->lo)
                                     : part(S.chrom[g.chrom], S.size[g.chrom], T[i]->lo, T[i]->hi);
             }
         });
+        // The explained ones have nothing new that would tell their class: they are taken for usual ones of their sort. With a
+        // share of their own, it could be small instead of them being mistakes
+        for (int way : {2, 3}) {
+            array<size_t, Held::SIZES> many{};
+            for (size_t i = 0; i < teachers; ++i)
+                if (asked[i].kind % SORTS == OTHER) ++many[asked[i].like[way]];
+            const size_t all = std::accumulate(many.begin() + 1, many.end(), (size_t)0);
+            int usual = 0;
+            for (size_t k = 0; 2 * k < all;) k += many[++usual];
+            for (auto& a : asked)
+                if (a.kind % SORTS == OTHER && !a.like[way]) a.like[way] = usual;
+        }
         Held held;
         const vector<float> real = teach<ODDS>(std::move(x), parts, asked, teachers, held, th);
         Sum before, after, in;
@@ -111,7 +127,11 @@ class Taught {
         }
         auto shares = [&](int less) {
             char b[64];
-            auto of = [&](int sort) { return 100 * held.real({false, (u8)(sort + SORTS * less)}); };
+            auto of = [&](int sort) {
+                Asked a;
+                a.kind = sort + SORTS * less, a.odds = 3;  // sure ones
+                return 100 * held.real(a);
+            };
             snprintf(b, sizeof b, "%.1f%%, %.1f%%, %.1f%% and %.1f%%", of(0), of(1), of(2), of(3));
             return string(b);
         };

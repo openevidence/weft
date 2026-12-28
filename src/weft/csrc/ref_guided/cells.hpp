@@ -1,30 +1,9 @@
 // What the cells of the sample tell: how many molecules of each transcript every one has, and which exons far apart
 // belong to one transcript.
 #pragma once
-#include "lines.hpp"
+#include "amounts.hpp"
 
 namespace weft::rg {
-
-// Can a molecule come from a transcript with these exons? It has the introns of the transcript where it lies and no
-// others; as elsewhere, its ends may run some bases past a splice site
-static bool fits(const Molecules& M, size_t i, const vector<Block>& exon, int D) {
-    const Block* b = M[i];
-    const int n = M.blocks(i), cut = M.cut[i];
-    if (b[n - 1].second <= exon[0].first || b[0].first >= exon.back().second) return false;
-    int before = -1;
-    for (int k = 0; k < n; ++k) {
-        const int at = std::upper_bound(exon.begin(), exon.end(), b[k].second - 1,
-                                        [](int x, const Block& e) { return x < e.first; }) -
-                       exon.begin() - 1;  // the last exon that begins before its end
-        const bool left = !k || k == cut, right = k + 1 == n || k + 1 == cut;  // are these ends of a read?
-        const int e = std::max(0, at);
-        if (e && b[k].first < exon[e].first - (left ? D - 1 : 0)) return false;
-        if (e + 1 < (int)exon.size() && b[k].second > exon[e].second + (right ? D - 1 : 0)) return false;
-        if (!left && (e != before + 1 || exon[before].second != b[k - 1].second || exon[e].first != b[k].first)) return false;
-        before = e;
-    }
-    return true;
-}
 
 // The molecules of each cell, divided among the transcripts of a gene
 class Matrix {
@@ -44,16 +23,16 @@ class Matrix {
                 v[w++] = x;
         v.resize(w);
     }
-    // The rows of the transcripts from one to another, all of which lie on this segment
-    static string rows(const Sample& S, const Segment& G, const Lines& L, size_t from, size_t to, int D) {
-        const int n = to - from;
+    // The rows of some transcripts, all of which lie on this segment
+    static string rows(const Sample& S, const Segment& G, const Lines& L, const vector<size_t>& of, int D) {
+        const int n = of.size();
         vector<vector<Block>> exon(n);
         vector<int> reach(n);  // the furthest end of those up to each
         std::map<int, vector<int>> gene;
         for (int k = 0; k < n; ++k) {
-            exon[k] = L.v[from + k].exons();
+            exon[k] = L.v[of[k]].exons();
             reach[k] = std::max(k ? reach[k - 1] : 0, exon[k].back().second);
-            gene[L.id[from + k].first].push_back(k);
+            gene[L.id[of[k]].first].push_back(k);
         }
         std::map<pair<int, vector<int>>, int> number;  // of the sets of transcripts of a gene that some molecule fits
         vector<const vector<int>*> set;
@@ -66,11 +45,9 @@ class Matrix {
             if (a == z || (z == a + 1 && !M.owner[a].cell)) return;
             const int lo = M[i][0].first, hi = M[i][M.blocks(i) - 1].second, strand = M.strand(i);
             fit.clear();
-            int k = std::partition_point(L.v.begin() + from, L.v.begin() + to, [&](const Line& t) { return t.first.first < hi; }) -
-                    L.v.begin() - from;
+            int k = std::partition_point(of.begin(), of.end(), [&](size_t t) { return L.v[t].first.first < hi; }) - of.begin();
             while (k-- > 0 && reach[k] > lo)
-                if ((strand == 2 || strand == L.v[from + k].strand) && fits(M, i, exon[k], D))
-                    fit[L.id[from + k].first].push_back(k);
+                if ((strand == 2 || strand == L.v[of[k]].strand) && fits(M, i, exon[k], D)) fit[L.id[of[k]].first].push_back(k);
             for (auto& f : fit) {
                 std::sort(f.second.begin(), f.second.end());
                 const auto x = number.emplace(f, (int)set.size());
@@ -93,9 +70,9 @@ class Matrix {
             const auto& t = gene[v[a].gene];
             const int m = t.size();
             double all = 0, most = 0;
-            for (int k : t) most = std::max<double>(most, L.v[from + k].rate);
+            for (int k : t) most = std::max<double>(most, L.v[of[k]].rate);
             usual.assign(m, 1.0 / m);
-            for (int k = 0; most > 0 && k < m; ++k) all += usual[k] = L.v[from + t[k]].rate / most;
+            for (int k = 0; most > 0 && k < m; ++k) all += usual[k] = L.v[of[t[k]]].rate / most;
             for (double& x : usual) x /= most > 0 ? all : 1;
             share = usual;
             for (int round = 0; round < 1000; ++round) {
@@ -118,7 +95,7 @@ class Matrix {
             for (int k = 0; k < m; ++k) {
                 if (got[k] < 5e-4) continue;
                 snprintf(row, sizeof row, "%.3f\n", got[k]);
-                out += S.cells->name[v[a].cell - 1] + '\t' + L.transcript(from + t[k]) + '\t' + L.gene(from + t[k]) + '\t' + row;
+                out += S.cells->name[v[a].cell - 1] + '\t' + L.transcript(of[t[k]]) + '\t' + L.gene(of[t[k]]) + '\t' + row;
             }
         }
         return out;
@@ -128,27 +105,24 @@ class Matrix {
     static void write(const string& path, const Sample& S, const Lines& L, int D, int th) {
         File f(path);
         fprintf(f, "cell_barcode\ttranscript_id\tgene_id\tcount\n");
-        std::map<pair<int, int>, const Segment*> place;  // of the segments, by chromosome and begin
-        for (auto& g : S.segment) place[{g.chrom, g.from}] = &g;
         struct Job {
-            const Segment* g;
-            size_t from, to;
+            int segment;
+            vector<size_t> of;
             string rows;
         };
         vector<Job> job;
+        vector<int> at(S.segment.size(), -1);
         for (size_t k = 0; k < L.v.size(); ++k) {
-            const auto it = place.upper_bound({L.v[k].chrom, L.v[k].first.first});
-            if (it == place.begin()) continue;
-            const Segment* g = std::prev(it)->second;
-            if (job.empty() || job.back().g != g) job.push_back({g, k, k, {}});
-            job.back().to = k + 1;
+            int& j = at[L.v[k].segment];
+            if (j < 0) j = job.size(), job.push_back({L.v[k].segment, {}, {}});
+            job[j].of.push_back(k);
         }
         const size_t some = 4 * th;  // segments, whose rows are in memory
         for (size_t a = 0; a < job.size(); a += some) {
             const size_t n = std::min(some, job.size() - a);
             each_of(n, th, [&](size_t k) {
                 Job& x = job[a + k];
-                x.rows = rows(S, *x.g, L, x.from, x.to, D);
+                x.rows = rows(S, S.segment[x.segment], L, x.of, D);
             });
             for (size_t k = 0; k < n; ++k) fwrite(job[a + k].rows.data(), 1, job[a + k].rows.size(), f), string().swap(job[a + k].rows);
         }
@@ -290,17 +264,13 @@ class Together {
         each_of(job.size(), th, [&](size_t j) {
             Job& x = job[j];
             const Line& t = (*x.T)[0];
-            const Segment* g = nullptr;
-            for (auto& s : S.segment)
-                if (s.chrom == t.chrom && s.from <= t.first.first && s.to > t.first.first) g = &s;
-            if (!g) return;
             int lo = INT32_MAX, hi = 0;
             for (auto& t : *x.T) {
                 const auto e = t.exons();
                 lo = std::min(lo, e[0].first), hi = std::max(hi, e.back().second);
             }
             Molecules M(true);
-            Source F(*g, true);
+            Source F(S.segment[t.segment], true);
             F.each([&](const Molecules& m, size_t i) {
                 if (m[i][0].first < hi && m[i][m.blocks(i) - 1].second > lo && m.strand(i) != 1 - t.strand)
                     M.add(m[i], &m.right[m.first[i]], m.blocks(i), m.about(i), m.tails(i), m.owner.data() + m.whose[i],

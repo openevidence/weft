@@ -1,3 +1,15 @@
+## v0.16.0 (2026-12-28)
+
+### Changed
+- **Unified first-principles reference-guided engine upgrades (`src/weft/csrc/ref_guided/`):**
+  - Replaced global retrocopy density with a depth-stratified isotonic Bayes factor (`slips.hpp` `Lasting`), curing low-intron-density transcriptome wipeouts and STAR `sjdbGTFfile` genomic-DNA leakage (*Plasmodium* 120 → 0; 0/16 STAR DNA, 0/66 WGS DNA).
+  - Replaced global unfinished-read rates with per-locus empirical-Bayes exon-span rates (`unfinished.hpp`, `sides.hpp`, guarding `!std::isfinite(both)` against `inf / (inf - inf)` NaN-to-`u32` casts), curing short-vs-long fragment suppression and global unfinished-read inversion, and removed the hard long-read single-exon coverage cliff (`plain.hpp`).
+  - Made `-G` sparse-annotation-safe via `weaker()` separation of unannotated genes (`teacher.hpp`, `taught.hpp`) and added partial-read annotated transcript recovery (`partly.hpp`, emitting `introns_shown "k/m"`): chr19-only mouse sims 11.1 / 74.2 / 43.7 → **93.9 / 80.6 / 78.1**, 3%-gene mouse sims 30.4 / 70.2 / 53.3 → **92.5 / 80.2 / 78.6**, and 3 real human sparse `-G` sets 20.6 → **46.5** (above 42.6 without `-G`).
+  - Added calibrated Beta-mixture transcript start/end placement (`ends.hpp`) and SQUAREM-accelerated joint EM abundance estimation (`amounts.hpp`, with clamped step and monotone round-999 fallback), and preserved exact stranded `M.of` counts across `Coded::open()`, `Coded::Coded()`, `Coded::put()`, and `Molecules::once()` (`molecules.hpp`).
+  - Lifted **13 of 15** official open human and mouse unguided datasets in paired same-host evaluation (mean intron-chain F1 **12.65 → 12.79**, +0.15 pp), 6-set human strict `-G` mean **54.3 → 55.3**, and 84-sample incomplete-annotation stress suite **88.7% → 99.8%** (worst sample 0.0% → 85.0%, alt-splice 0/45 → 100%).
+  - Documented honest trade-offs: whole-genome unguided peak `VmHWM` RAM +13.9% to +71.1% vs v0.15.1 (0.19–0.40 GB whole-genome; warm-cache 16-dataset 16-thread geometric mean 1.10× wall / 1.23× RAM unguided and 1.11× wall / 1.20× RAM `-G` vs v0.15.1, still 0.35× wall / 0.45× RAM vs StringTie 3 `-G`), precision -0.2 to -2.1 pp on 12/15 unguided sets, K562 PE `-G` 56.2 → 55.6, PacBio incomplete SIRV 89.1 → 84.6, and synthetic stress false calls (`mk6` 11.7 → 37.6; `user_84` 9.2 → 24.4).
+  - Kept *de novo* PE and LR pipelines 100% byte-identical to v0.15.1; verified 0-byte tied-coordinate BAM read-order invariance on WTC11 ONT dRNA and PacBio Iso-Seq, 0 warnings across 5 GCC/Clang `-Werror` builds, 41/41 + 17/17 ASan+UBSan+`float-cast-overflow`+pattern+`_GLIBCXX_ASSERTIONS` pass, and 246/246 tests pass.
+
 ## v0.15.1 (2026-12-28)
 
 ### Fixed

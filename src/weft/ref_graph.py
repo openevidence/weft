@@ -36,6 +36,7 @@ class AssembledTranscript:
     found_again: float = 1.0  # probability that another sample shows it; beside an annotation, that it is real
     reference_id: str = ""  # the annotated transcript with the same introns, if there is one, and its gene
     ref_gene_id: str = ""
+    introns_shown: str = ""  # "3/7": beside an annotation, if the molecules show only 3 of its 7 introns
 
 
 def _is_binary_bam(path: str) -> bool:
@@ -78,6 +79,7 @@ def _parse_gtf_transcripts(gtf_path: str) -> List[AssembledTranscript]:
                     found_again=float(attrs.get("found_again", "1.0")),
                     reference_id=attrs.get("reference_id", ""),
                     ref_gene_id=attrs.get("ref_gene_id", ""),
+                    introns_shown=attrs.get("introns_shown", ""),
                 )
                 tx_map[tid] = tx
                 tx_order.append(tid)
