@@ -1,0 +1,299 @@
+{
+  "version": "0.17.0",
+  "sources": [
+    "results_open_v0160.json",
+    "weft-v017-bench.json",
+    "terminal_report.json",
+    "results_gen3_slot3_v0160_summary.json (open_verification_summary only)"
+  ],
+  "panel_a_ref_guided_and_hybrid": [
+    {
+      "label": "WTC11 PacBio Iso-Seq",
+      "modality": "Long-read",
+      "weft": 16.73,
+      "stringtie": 13.6,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 12.62
+    },
+    {
+      "label": "WTC11 PacBio CapTrap",
+      "modality": "Long-read",
+      "weft": 12.63,
+      "stringtie": 9.11,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 8.25
+    },
+    {
+      "label": "WTC11 ONT dRNA",
+      "modality": "Long-read",
+      "weft": 11.36,
+      "stringtie": 7.9,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 5.28
+    },
+    {
+      "label": "WTC11 ONT cDNA",
+      "modality": "Long-read",
+      "weft": 11.48,
+      "stringtie": 9.84,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 8.46
+    },
+    {
+      "label": "A549 ONT dRNA",
+      "modality": "Long-read",
+      "weft": 12.67,
+      "stringtie": 9.36,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 6.61
+    },
+    {
+      "label": "K562 ONT dcDNA",
+      "modality": "Long-read",
+      "weft": 13.27,
+      "stringtie": 10.0,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 6.74
+    },
+    {
+      "label": "HCT116 ONT PCR-cDNA",
+      "modality": "Long-read",
+      "weft": 7.63,
+      "stringtie": 4.96,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 3.21
+    },
+    {
+      "label": "Mouse mESC PacBio",
+      "modality": "Long-read",
+      "weft": 8.06,
+      "stringtie": 5.99,
+      "alt_name": "IsoQuant 4.2",
+      "alt": 5.63
+    },
+    {
+      "label": "WTC11 Illumina PE",
+      "modality": "Short-read",
+      "weft": 11.59,
+      "stringtie": 9.44,
+      "alt_name": "Scallop2",
+      "alt": 10.35
+    },
+    {
+      "label": "HepG2 Illumina PE",
+      "modality": "Short-read",
+      "weft": 12.39,
+      "stringtie": 10.71,
+      "alt_name": "Scallop2",
+      "alt": 11.54
+    },
+    {
+      "label": "K562 Illumina PE",
+      "modality": "Short-read",
+      "weft": 12.25,
+      "stringtie": 10.32,
+      "alt_name": "Scallop2",
+      "alt": 11.62
+    },
+    {
+      "label": "SEQC2 UHR Illumina PE",
+      "modality": "Short-read",
+      "weft": 14.27,
+      "stringtie": 11.66,
+      "alt_name": "Scallop2",
+      "alt": 12.92
+    },
+    {
+      "label": "WTC11 PE + PacBio",
+      "modality": "Hybrid",
+      "weft": 18.15,
+      "stringtie": 15.41,
+      "alt_name": null,
+      "alt": null
+    },
+    {
+      "label": "WTC11 PE + ONT dRNA",
+      "modality": "Hybrid",
+      "weft": 14.88,
+      "stringtie": 11.9,
+      "alt_name": null,
+      "alt": null
+    },
+    {
+      "label": "K562 PE + ONT dcDNA",
+      "modality": "Hybrid",
+      "weft": 14.57,
+      "stringtie": 12.29,
+      "alt_name": null,
+      "alt": null
+    }
+  ],
+  "panel_b_annotation_guided": [
+    {
+      "label": "Mouse PacBio\n(full -G)",
+      "weft": 97.2,
+      "stringtie": 93.4,
+      "isoquant": 96.8
+    },
+    {
+      "label": "Mouse ONT R10.4\n(full -G)",
+      "weft": 93.7,
+      "stringtie": 78.5,
+      "isoquant": 91.0
+    },
+    {
+      "label": "Mouse ONT R9.4\n(full -G)",
+      "weft": 88.7,
+      "stringtie": 73.5,
+      "isoquant": 71.1
+    },
+    {
+      "label": "Thin 1-tx/gene\n(PB / R10 / R9 avg)",
+      "weft": 87.3,
+      "stringtie": 74.0,
+      "isoquant": 79.7
+    },
+    {
+      "label": "Sparse chr19-only\n(PB / R10 / R9 avg)",
+      "weft": 84.2,
+      "stringtie": 69.0,
+      "isoquant": null
+    },
+    {
+      "label": "6 Real Human Sets\n(30% held out)",
+      "weft": 55.3,
+      "stringtie": 43.6,
+      "isoquant": null
+    }
+  ],
+  "panel_c_denovo_pe": [
+    {
+      "label": "S. pombe PE (1M)",
+      "weft_f1": 47.23,
+      "rnaspades_f1": 37.07,
+      "rnabloom_f1": 31.41,
+      "weft_splits": 163,
+      "rnaspades_splits": 184,
+      "rnabloom_splits": 162,
+      "weft_wall_s": 21.3,
+      "rnaspades_wall_s": 75.9,
+      "rnabloom_wall_s": 97.6,
+      "weft_ram_gb": 0.28,
+      "rnaspades_ram_gb": 4.03,
+      "rnabloom_ram_gb": 4.86
+    },
+    {
+      "label": "SEQC2 UHR PE (2M)",
+      "weft_f1": 2.37,
+      "rnaspades_f1": 1.47,
+      "rnabloom_f1": 1.55,
+      "weft_splits": 166,
+      "rnaspades_splits": 118,
+      "rnabloom_splits": 87,
+      "weft_wall_s": 65.6,
+      "rnaspades_wall_s": 204.4,
+      "rnabloom_wall_s": 139.3,
+      "weft_ram_gb": 0.68,
+      "rnaspades_ram_gb": 4.33,
+      "rnabloom_ram_gb": 3.54
+    },
+    {
+      "label": "HepG2 PE (2M)",
+      "weft_f1": 1.83,
+      "rnaspades_f1": 1.06,
+      "rnabloom_f1": 0.85,
+      "weft_splits": 81,
+      "rnaspades_splits": 22,
+      "rnabloom_splits": 22,
+      "weft_wall_s": 60.7,
+      "rnaspades_wall_s": 336.8,
+      "rnabloom_wall_s": 290.8,
+      "weft_ram_gb": 0.63,
+      "rnaspades_ram_gb": 4.28,
+      "rnabloom_ram_gb": 5.58
+    },
+    {
+      "label": "WTC11 PE (2M)",
+      "weft_f1": 1.02,
+      "rnaspades_f1": 0.54,
+      "rnabloom_f1": 0.47,
+      "weft_splits": 124,
+      "rnaspades_splits": 79,
+      "rnabloom_splits": 63,
+      "weft_wall_s": 100.6,
+      "rnaspades_wall_s": 373.1,
+      "rnabloom_wall_s": 249.8,
+      "weft_ram_gb": 0.88,
+      "rnaspades_ram_gb": 4.2,
+      "rnabloom_ram_gb": 5.36
+    }
+  ],
+  "panel_c_denovo_lr": [
+    {
+      "label": "Mouse mESC PacBio",
+      "weft_f1": 4.19,
+      "rnabloom_f1": 3.21
+    },
+    {
+      "label": "WTC11 PacBio",
+      "weft_f1": 3.72,
+      "rnabloom_f1": 2.67
+    },
+    {
+      "label": "WTC11 ONT dRNA",
+      "weft_f1": 1.17,
+      "rnabloom_f1": 0.86
+    },
+    {
+      "label": "A549 ONT dRNA",
+      "weft_f1": 0.54,
+      "rnabloom_f1": 0.28
+    }
+  ],
+  "panel_d_efficiency_and_dna_nulls": {
+    "efficiency_vs_incumbents": [
+      {
+        "mode": "Guided (-G)\nvs StringTie 3",
+        "time_ratio": 0.35,
+        "ram_ratio": 0.45
+      },
+      {
+        "mode": "De novo PE (S. pombe)\nvs rnaSPAdes 4.3",
+        "time_ratio": 0.28,
+        "ram_ratio": 0.07
+      },
+      {
+        "mode": "De novo PE (3 Human)\nvs rnaSPAdes 4.3",
+        "time_ratio": 0.25,
+        "ram_ratio": 0.17
+      },
+      {
+        "mode": "De novo PE (3 Human)\nvs RNA-Bloom 2.0",
+        "time_ratio": 0.33,
+        "ram_ratio": 0.15
+      }
+    ],
+    "genomic_dna_spliced_fps": [
+      {
+        "dataset": "Human WGS PE (-G)",
+        "weft": 0,
+        "stringtie": 11250
+      },
+      {
+        "dataset": "Human WGS PE (decoy -G)",
+        "weft": 0,
+        "stringtie": 11273
+      },
+      {
+        "dataset": "Human ONT WGS (-G)",
+        "weft": 0,
+        "stringtie": 81
+      },
+      {
+        "dataset": "Human ONT WGS (decoy -G)",
+        "weft": 0,
+        "stringtie": 85
+      }
+    ]
+  }
+}
