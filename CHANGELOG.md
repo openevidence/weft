@@ -1,3 +1,12 @@
+## v0.16.1 (2026-12-28)
+
+### Added
+- **Native Panbiota `.pbx` (PBX v1) single-cell ingestion (`src/weft/_pbx.py`, `src/weft/pbx.py`, `src/weft/cli.py`):**
+  - Added zero-new-dependency `.pbx` v1 reader supporting local paths and HTTP(S) Range URLs (HTTP 206 Partial Content with HTTP 200 fallback), full header/directory/block/shard CRC-32 verification, local `file_length` truncation checking, explicit stripping of held-back v1.0.0 flow/pseudotime blocks and `meta.flow`, optional Zstandard acceleration with pure-stdlib deflate-raw gene-shard fallback, and targeted single-gene / subset-gene shard decoding.
+  - Added public Python API (`weft.read_pbx`, `weft.load_pbx_counts`, unified `weft.load_cell_matrix` accepting both `.pbx` paths/URLs and WEFT `--cell-matrix` TSVs, `weft.pbx_to_cell_matrix_tsv`, `weft.pseudobulk_from_pbx`, `weft.is_pbx_source`, `weft.PbxReader`, `weft.PbxDataset`, `weft.PbxError`).
+  - Added `weft pbx {inspect, to-tsv, pseudobulk}` CLI subcommands with 100% backward compatibility across `weft assemble` and `weft annotate`.
+  - Zero C++ or statistical-core changes (`src/weft/csrc/` untouched; 100% bit-identical assembly output vs v0.16.0).
+
 ## v0.16.0 (2026-12-28)
 
 ### Changed

@@ -8,6 +8,7 @@ import time
 from . import __version__
 from .annotate import annotate_with_parallax
 from .denovo_graph import assemble_denovo
+from .pbx import PbxError, PbxReader, pbx_to_cell_matrix_tsv, pseudobulk_from_pbx
 from .ref_graph import assemble_reference
 
 
@@ -40,6 +41,25 @@ def build_parser() -> argparse.ArgumentParser:
     ann.add_argument("-o", "--output", required=True, help="Output annotation TSV")
     ann.add_argument("--evalue", type=float, default=1e-5, help="E-value threshold")
     ann.add_argument("--top-k", type=int, default=1, help="Top hits per transcript")
+
+    pbx = sub.add_parser("pbx", help="Inspect, convert, or summarize Panbiota (.pbx) single-cell files or URLs")
+    pbx_sub = pbx.add_subparsers(dest="pbx_cmd", required=True)
+
+    p_ins = pbx_sub.add_parser("inspect", help="Print .pbx header, metadata, cell columns, and block inventory")
+    p_ins.add_argument("source", help="Local .pbx file path or HTTP(S) Range URL")
+
+    p_tsv = pbx_sub.add_parser("to-tsv", help="Export a .pbx file/URL to WEFT sparse --cell-matrix TSV format")
+    p_tsv.add_argument("source", help="Local .pbx file path or HTTP(S) Range URL")
+    p_tsv.add_argument("-o", "--output", required=True, help="Output sparse TSV path")
+    p_tsv.add_argument("--min-count", type=float, default=0.5, help="Minimum count threshold (default 0.5)")
+    p_tsv.add_argument("--genes", nargs="+", default=None, help="Optional subset of gene names or IDs")
+
+    p_pb = pbx_sub.add_parser("pseudobulk", help="Compute per-group pseudobulk sums, detection fractions, and mean log1p expression")
+    p_pb.add_argument("source", help="Local .pbx file path or HTTP(S) Range URL")
+    p_pb.add_argument("-o", "--output", required=True, help="Output pseudobulk TSV path")
+    p_pb.add_argument("--groupby", default="cluster", help="Cell column to group by (default: cluster; or 'all')")
+    p_pb.add_argument("--min-count", type=float, default=0.5, help="Detection count threshold (default 0.5)")
+    p_pb.add_argument("--genes", nargs="+", default=None, help="Optional subset of gene names or IDs")
     return p
 
 
@@ -135,6 +155,46 @@ def main(argv=None) -> int:
         )
         print(f"[WEFT] Annotated {len(anns)} transcript hits -> {args.output}")
         return 0
+
+    if args.cmd == "pbx":
+        try:
+            if args.pbx_cmd == "inspect":
+                with PbxReader(args.source) as reader:
+                    print(f"source: {args.source}")
+                    print(f"shape: {reader.n_cells} cells x {reader.n_genes} genes (version={reader.version}, flags={reader.flags})")
+                    for k in ("accession", "species", "modality", "matrix", "assay"):
+                        if k in reader.meta:
+                            print(f"{k}: {reader.meta[k]}")
+                    print(f"cell_columns: {', '.join(reader.cell_columns)}")
+                    print(f"blocks ({len(reader.blocks)}): {', '.join(sorted(reader.blocks.keys()))}")
+                return 0
+            if args.pbx_cmd == "to-tsv":
+                n_w = pbx_to_cell_matrix_tsv(
+                    args.source, args.output, min_count=args.min_count, genes=args.genes
+                )
+                dt = time.perf_counter() - t0
+                print(f"[WEFT] Exported {n_w} non-zero entries -> {args.output} ({dt:.2f}s)")
+                return 0
+            if args.pbx_cmd == "pseudobulk":
+                res = pseudobulk_from_pbx(
+                    args.source, groupby=args.groupby, genes=args.genes, min_count=args.min_count
+                )
+                with open(args.output, "w", encoding="utf-8") as fh:
+                    fh.write("group\tn_cells\tgene_id\tgene_name\tsum\tdetected\tdetect_frac\tmean_log1p_1e4\n")
+                    for gi, grp in enumerate(res["groups"]):
+                        nc = int(res["n_cells"][gi])
+                        for fi, (gid, gnm) in enumerate(zip(res["gene_ids"], res["gene_names"])):
+                            fh.write(
+                                f"{grp}\t{nc}\t{gid}\t{gnm}\t{res['sum'][gi, fi]:.6g}\t"
+                                f"{int(res['detected'][gi, fi])}\t{res['detect_frac'][gi, fi]:.6f}\t"
+                                f"{res['mean_log1p_1e4'][gi, fi]:.6f}\n"
+                            )
+                dt = time.perf_counter() - t0
+                print(f"[WEFT] Wrote pseudobulk ({len(res['groups'])} groups x {len(res['gene_ids'])} genes) -> {args.output} ({dt:.2f}s)")
+                return 0
+        except (OSError, PbxError, KeyError, ValueError) as exc:
+            print(f"[WEFT] Error: {exc}", file=sys.stderr)
+            return 2
 
     return 1
 
