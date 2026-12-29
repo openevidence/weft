@@ -514,3 +514,36 @@ def test_unified_load_cell_matrix_tsv_header_precision_pseudobulk_and_cli(tmp_pa
     assert cli_main(["pbx", "pseudobulk", p, "-o", pb_cli, "--groupby", "cluster"]) == 0
     lines = Path(pb_cli).read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 + 2 * 6
+
+
+def test_pbx_tsv_gz_roundtrip_empty_genes_and_malformed_schema_json(tmp_path):
+    X, barcodes, gnames, gids, clusters = _sample_matrix()
+    p = str(tmp_path / "atlas_gz.pbx")
+    write_synthetic_pbx(p, X, barcodes, gnames, gids, clusters, include_svg=True)
+
+    # 1. Empty genes=[] indexing safety (including NumPy 1.24-1.26)
+    ds_empty = weft.read_pbx(p, genes=[])
+    assert ds_empty.shape == (6, 0)
+    assert ds_empty.counts.shape == (6, 0)
+    assert len(ds_empty.var["svg_category"]) == 0
+
+    # 2. Auto-gzip .tsv.gz export + transparent .tsv.gz load_cell_matrix() parity!
+    gz_p = str(tmp_path / "cells.tsv.gz")
+    nw = weft.pbx_to_cell_matrix_tsv(p, gz_p, min_count=0.5)
+    assert nw == int(np.count_nonzero(X.data > 0.5))
+    assert Path(gz_p).read_bytes()[:2] == b"\x1f\x8b"  # true gzip magic!
+    ds_gz = weft.load_cell_matrix(gz_p)
+    assert ds_gz.counts.nnz == nw
+
+    # 3. Contrived valid-CRC malformed schema JSON (arrays: [123], arrays: [], categories: null) -> PbxError!
+    packed_one = _deflate_raw(bytes([0]))
+    crc_one = zlib.crc32(packed_one) & 0xFFFFFFFF
+    for tag, blk in [
+        ("bad_arr_elem", {"name": "cell/x", "type": "column", "codec": CODEC_DEFLATE, "offset": 0, "size": len(packed_one), "raw": 1, "crc": crc_one, "arrays": [123]}),
+        ("empty_arrays", {"name": "cell/x", "type": "column", "codec": CODEC_DEFLATE, "offset": 0, "size": len(packed_one), "raw": 1, "crc": crc_one, "arrays": []}),
+        ("null_cats", {"name": "cell/cluster", "type": "view", "codec": CODEC_DEFLATE, "offset": 0, "size": len(packed_one), "raw": 1, "crc": crc_one, "categories": None, "arrays": [{"name": "cluster", "dtype": "u8", "shape": [1], "at": 0, "bytes": 1}]}),
+    ]:
+        fp = str(tmp_path / f"{tag}.pbx")
+        Path(fp).write_bytes(_pack_pbx({"format": "pbx", "version": 1, "meta": {}, "blocks": [blk]}, packed_one, 1, 1))
+        with pytest.raises(PbxError):
+            weft.read_pbx(fp)

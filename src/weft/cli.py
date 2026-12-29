@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tsv = pbx_sub.add_parser("to-tsv", help="Export a .pbx file/URL to WEFT sparse --cell-matrix TSV format")
     p_tsv.add_argument("source", help="Local .pbx file path or HTTP(S) Range URL")
-    p_tsv.add_argument("-o", "--output", required=True, help="Output sparse TSV path")
+    p_tsv.add_argument("-o", "--output", required=True, help="Output sparse TSV path (auto-gzipped when ending with .gz)")
     p_tsv.add_argument("--min-count", type=float, default=0.5, help="Minimum count threshold (default 0.5)")
     p_tsv.add_argument("--genes", nargs="+", default=None, help="Optional subset of gene names or IDs")
 

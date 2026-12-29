@@ -1,3 +1,15 @@
+## v0.17.0 (2026-12-29)
+
+### Changed
+- **Continuous intact-molecule physical supply model for *de novo* paired-end assembly (`src/weft/csrc/weft_pe_processing.hpp`, `src/weft/csrc/weft_pe_ends.hpp`, `src/weft/csrc/weft_pe_flow.hpp`, `src/weft/csrc/weft_pe_paths.hpp`, `setup.py`):**
+  - Added reverse-complement-invariant junction boundary EM (`processing::Register`, `processing::supply`) to estimate library-level unprocessed RNA retention supply directly from paired spellings, propagating it into Binomial-hypergeometric contact exposure (`Exposure`), exact conditional fragment-length censoring (`Censored::sweep`), leave-one-trail-out boundary cleavage orientation (`Cleavage`), posterior-median overlapping termini (`Terminus::resolve`), and post-partition precursor branch assignment (`processing::assign_branches`).
+  - **Real *S. pombe* NovaSeq (1M pairs, 8 threads, same-host AB/BA):** Lifts exact 1-to-1 F1 42.28 -> 47.23 (+4.95 pp), 1-to-1 precision 41.0% -> 50.0%, exact 1-to-1 isoforms 861 -> 920, and cuts chimeric split flags 312 -> 163 (-47.8%) at 288.7 MB peak RAM (20.6s vs 18.3s; all-hit F1 56.94 -> 56.72).
+  - **Real human 2M-pair libraries (HepG2, SEQC2 UHR, WTC11):** 100% byte-identical FASTAs to v0.16.1 across all three libraries (wall 1.005×–1.007×, peak RAM 0.969×–1.001×).
+  - **Zero changes to `ref_guided/` or long-read *de novo* engines:** Verified 0-byte diff on PacBio Iso-Seq, ONT dRNA, unguided RG, and `-G` RG.
+- **Panbiota `.pbx` usability & hardening polish (`src/weft/_pbx.py`, `src/weft/pbx.py`, `src/weft/cli.py`):**
+  - Auto-gzips `pbx_to_cell_matrix_tsv()` / `weft pbx to-tsv` when the output path ends in `.gz` and transparently reads `.tsv.gz` in `load_cell_matrix()`.
+  - Hardens empty-`genes=[]` indexing (`np.asarray(sel, dtype=np.intp)`) for NumPy 1.24–1.26 and wraps contrived schema-malformed directory JSON cleanly in `PbxError`.
+
 ## v0.16.1 (2026-12-28)
 
 ### Added

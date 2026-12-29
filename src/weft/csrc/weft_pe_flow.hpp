@@ -1,7 +1,8 @@
 // Infer gene-sized blocks on the physical insert graph before growing any
 // transcript. The frame contrast uses no gene catalog and no orientation tags.
 #pragma once
-#include "weft_pe_graph.hpp"
+#include "weft_pe_processing.hpp"
+#include "weft_pe_ends.hpp"
 
 namespace wpe::flow {
 
@@ -76,6 +77,17 @@ static inline vector<Domain> domains(const string& s) {
 
 static inline u64 edge_key(u32 x, u32 y) { return ((u64)x<<32)|y; }
 
+// We infer a pair of endpoints even if separation itself is uncertain.
+// With no break both parents retain all available words. In the observed
+// contact state they need only the shortest feasible overlap. In between,
+// crossing visits determine the conditional distribution of both ends.
+struct Ownership {
+    long double exact = 1, spread = 0, intact = 0;
+    bool separate() const { return exact + spread > intact; }
+    bool measured() const { return spread == 0 && intact == 0; }
+    long double total() const { return exact + spread + intact; }
+};
+
 // The end of one RNA and start of the next can overlap. Keep the most
 // whole visits, then the fewest common words, preferring centered ends
 // and resolving any exact tie in the stored orientation. In word-start
@@ -83,6 +95,99 @@ static inline u64 edge_key(u32 x, u32 y) { return ((u64)x<<32)|y; }
 struct Terminus {
     int at,lo,hi;
     vector<pair<int,int>> visits;
+    // Work in word-start coordinates. After choosing a cut, x is the
+    // leftward reach of the right parent and y the rightward reach of the
+    // left parent. A crossing (s,e) requires x>=s or y>=e. A visit that
+    // can arise on both sides has total assignment probability one. If it
+    // fits only on the left, its weight is the left parent's share of
+    // coverage. The joint law thus factors except for a monotone frontier;
+    // suffix sums give both marginal medians in linear time.
+    struct Extent {
+        int room;
+        long double h, gap, forced;
+        vector<long double> density,tail;
+        void fill(const vector<pair<int,int>>& crossed,bool reverse) {
+            density.resize(room+1);tail.assign(room+2,-std::numeric_limits<long double>::infinity());
+            vector<size_t> nh(room+1);
+            size_t open=crossed.size();
+            for(const auto& z:crossed){int s=reverse?z.second:z.first;if(s<=room)++nh[s];}
+            // Probability of no new parent after d words, integrated over
+            // the Gamma(h+1/2,gap) posterior of the Poisson arrival rate.
+            for(int i=0;i<=room;++i){
+                open-=nh[i];
+                const auto r=h+.5L;
+                const auto S=-r*std::log1p(i/gap);
+                const auto d=-r*std::log1p(1.L/(i+gap));
+                density[i]=S+std::log(-std::expm1(d)) + open*forced;
+            }
+            for(int i=room;i>=0;--i){
+                const auto a=density[i],b=tail[i+1];
+                tail[i]=std::max(a,b)+std::log1p(std::exp(-std::abs(a-b)));
+            }
+        }
+        int median(const Extent& other, const vector<pair<int,int>>& crossed, bool reverse,
+                   const Ownership& state, int atom, vector<long double>* margins=nullptr) {
+            vector<int> suffix(room+2);
+            for(const auto& z:crossed){
+                int s=reverse?z.second:z.first,b=reverse?z.first:z.second;
+                int u=std::min(room+1,s);suffix[u]=std::max(suffix[u],b);
+            }
+            long double peak=-std::numeric_limits<long double>::infinity();
+            for(int i=room;i>=0;--i){
+                int y=suffix[i+1];suffix[i]=std::max(suffix[i],y);
+                if(y>other.room){density[i]=-std::numeric_limits<long double>::infinity();continue;}
+                density[i]+=other.tail[y];peak=std::max(peak,density[i]);
+            }
+            if(!std::isfinite(peak))throw std::logic_error("no viable orientation");
+            vector<long double> pref(room+1);
+            long double all=0,run=0;
+            for(int i=0;i<=room;++i){pref[i]=all;density[i]=std::exp(density[i]-peak);all+=density[i];}
+            if(margins)margins->assign(room+1,0.L);
+            int ans=-1;
+            for(int i=room;i>=0;--i){
+                run+=density[i];
+                const auto upper = state.spread*run + (state.intact + (i <= atom ? state.exact : 0))*all;
+                const auto lower = state.spread*pref[i] + (i > atom ? state.exact : 0)*all;
+                if(margins)(*margins)[i]=(upper+lower>0)?(upper-lower)/(upper+lower):0.L;
+                if(ans<0 && upper>=lower)ans=i;
+            }
+            if(ans>=0)return ans;
+            throw std::logic_error("inconsistent terminal assignment");
+        }
+    };
+    long double head=0,foot=0,gap=0;
+    Ownership state{};
+    vector<pair<int,int>> contained{};
+    void resolve(int& L,int& R)const{
+        if (state.measured()) return;
+        vector<pair<int,int>> links;
+        for(auto [s,e]:visits){
+            if(s<lo&&e>hi)continue;
+            if(s>=at||e<=at)throw std::logic_error("recorded crossing without a span");
+            links.emplace_back(at-s,e-at);
+        }
+        for(auto [s,e]:contained){
+            if(s<at && e<=at && s>=lo)links.emplace_back(at-s,0);
+            if(e>at && s>=at && e<=hi)links.emplace_back(0,e-at);
+        }
+        const auto p=(head+.5L)/(head+foot+1);
+        Extent x{at-lo,foot,gap,std::log(p),{},{}},y{hi-at,head,gap,std::log1p(-p),{},{}};
+        x.fill(links,false);y.fill(links,true);
+        vector<long double> mx,my;
+        const int rx0=x.median(y,links,false,state,at-L,&mx);
+        const int ry0=y.median(x,links,true,state,R-at,&my);
+        int rx=rx0,ry=ry0;
+        const auto tol=std::sqrt(std::numeric_limits<long double>::epsilon());
+        for(auto [a,b]:links){
+            if(a>rx0 && b>ry0 && a<=x.room && b<=y.room && mx[a]+my[b]>=-tol){
+                if(mx[a]>=my[b])rx=std::max(rx,a);
+                if(my[b]>=mx[a])ry=std::max(ry,b);
+            }
+        }
+        L=at-rx;
+        R=at+ry;
+        for(auto [a,b]:links)if(a>at-L&&b>R-at)throw std::logic_error("two posterior medians exclude a required visit");
+    }
     bool operator<(const Terminus& o)const{return at<o.at;}
     bool operator==(const Terminus& o)const{return at==o.at;}
     void fit(){
@@ -104,7 +209,9 @@ struct Terminus {
             if(y>hi)break;
         }
         if(y<=hi)see(at);
+        resolve(L,R);
         lo=L;hi=R;
+        vector<pair<int,int>>().swap(contained);
         vector<pair<int,int>>().swap(visits);
     }
     int boundary(int a,int b)const{
@@ -142,7 +249,14 @@ struct Partition {
                 if(a>=b)continue;
                 if(u&1u){int p=n-b;b=n-a;a=p;}
                 auto it=std::upper_bound(v.begin(),v.end(),a,[](int x,const Terminus& t){return x<t.at;});
+                // An adjacent non-crossing visit may be shared, too. More
+                // distant cuts cannot own it: their supports are disjoint.
+                if (it != v.begin()) {
+                    auto& z=*std::prev(it);
+                    if (!z.state.measured() && b<=z.hi) z.contained.emplace_back(a,b);
+                }
                 while(it!=v.end() && it->at<b){it->visits.emplace_back(a,b);++it;}
+                if (it!=v.end() && !it->state.measured() && it->lo<=a) it->contained.emplace_back(a,b);
             }
         };
         if(!cuts)return;
@@ -416,22 +530,161 @@ struct Scan {
     }
 };
 
-// Place the observed contact count independently on each side in a
-// common pool of h slots. The chance of zero common slots is the ratio
-// C(h-y,x)/C(h,x). The returned product may stop early only once no
-// further factor or coding evidence could give a positive break score.
-static inline long double disjoint(u64 x,u64 y,u64 h){
-    if(x>h || y>h)throw std::logic_error("unavailable marginal");
-    if(!h || x>h-y)return 0;
-    if(y<x)std::swap(x,y);
-    long double p=1;
-    for(u64 i=0;i<x;++i){
-        p*=static_cast<long double>(h-y-i)/(h-i);
-        if(p<=1-p)break;
-    }
-    return p;
-}
+// A parent with n local opportunities has Binomial(n, rate) unprocessed
+// molecules. Recur from a mode so the anchor mass remains representable.
+// Retain only the two active marginals, not a table for every depth seen.
+struct Exposure {
+    struct Law {
+        u64 depth = UINT64_MAX;
+        vector<long double> mass, tail;
+        void fit(u64 n, long double rate) {
+            if (n == depth) return;
+            depth = n;
+            mass.resize(n + 1);
+            tail.assign(n + 2, 0);
+            const auto mode = (u64)((n + 1) * rate);
+            mass[mode] = 1;
+            for (u64 k = mode; k > 0; --k)
+                mass[k - 1] = mass[k] * k * (1 - rate) / ((n - k + 1) * rate);
+            for (u64 k = mode; k < n; ++k)
+                mass[k + 1] = mass[k] * (n - k) * rate / ((k + 1) * (1 - rate));
+            const auto total = std::accumulate(mass.begin(), mass.end(), 0.L);
+            for (u64 k = n + 1; k--;) {
+                mass[k] /= total;
+                tail[k] = tail[k + 1] + mass[k];
+            }
+        }
+    };
+    Law lower, upper;
+    vector<long double> empty;
+    const long double rate;
+    explicit Exposure(long double fraction) : rate(fraction) {}
 
+    // Computational upper bound only. Let S be the largest independent
+    // disjoint pair of equal prefixes of two uniform orderings of h slots.
+    // P(S >= j) = C(h-j,j)/C(h,j) <= exp(-j*j/h), hence E[S] is at most
+    // the Gaussian half-integral sqrt(pi*h)/2 < sqrt(h). Separation needs
+    // the precursor count plus S to reach c. Markov's inequality then
+    // rules out some bonds without having to expand either distribution.
+    bool possible(u64 c, u64 a, u64 b, long double left, long double right) const {
+        const auto width = std::sqrt((long double)std::min(a, b));
+        const auto upper_bound = [&](u64 n) { return std::min((long double)c, width + rate * n); };
+        return left * upper_bound(a) + right * upper_bound(b) >= c;
+    }
+
+    // Given k unprocessed molecules, r = c-k mature contacts remain on each
+    // side. Two independent r-subsets of h slots are disjoint with probability
+    // C(h-r,r)/C(h,r). They then require two independent coding messages.
+    // If the source alone can explain every contact by a precursor, only
+    // its own marker is required. This needs at least one precursor, even
+    // at an unoccupied bond. Neither source is preferred a priori.
+    long double probability(u64 c, u64 a, u64 b, long double left, long double right) {
+        if (a > b) { std::swap(a, b); std::swap(left, right); }
+        // Two unmeasured sides cannot support a decision. This also
+        // recovers the zero-precursor limit when no slots are present.
+        if (!a) return 0;
+        if (lower.depth != a) {
+            lower.fit(a, rate);
+            empty.assign(a / 2 + 1, 1);
+            for (u64 k = 0; k < a / 2; ++k)
+                empty[k + 1] = empty[k] * (a - 2 * k) * (a - 2 * k - 1) / (a - k) / (a - k);
+        }
+        if (a != b) upper.fit(b, rate);
+        const u64 first = c > a / 2 ? c - a / 2 : 0;
+        const u64 last = std::max<u64>(1, c);
+        auto origin = [&](const Law& law, long double source, long double other) {
+            long double disjoint = 0;
+            for (u64 k = first; k < last; ++k) disjoint += law.mass[k] * empty[c - k];
+            return source * (law.tail[last] + other * disjoint);
+        };
+        return (origin(lower, left, right) + origin(a == b ? lower : upper, right, left)) / 2;
+    }
+
+    // Occupancy of RNA at a proposed contact. Keep precursor availability
+    // as a design variable: length and orientation observations can resolve
+    // a contact within a trial with precursor present, but cannot create
+    // precursors. A lone parent has the same orientation on both sides.
+    struct Contact {
+        using Real = long double;
+        Real fixed = 0, vacant = 0, active = 0, unbroken = 0;
+        Real solo[2]{}, dual[2]{};
+        static Real add(Real x, Real y) {
+            if (y > x) std::swap(x, y);
+            return std::isfinite(y) ? x + std::log1p(std::exp(y - x)) : x;
+        }
+        // The capture process is a nuisance. Minimize improvement over
+        // leaving the RNA intact under transferable marks and under their
+        // erasure. The posterior is monotone in the common likelihood
+        // ratio, so the lower likelihood realizes the worst case. Ignore
+        // marks in trials where no precursor was available in the first place.
+        Ownership posterior(const array<Real,2>& length, Real orientation) const {
+            Real marked = -std::numeric_limits<Real>::infinity();
+            for (int i : {0, 1}) {
+                if (solo[i]) marked = add(marked, std::log(solo[i]) + length[i]);
+                if (dual[i]) marked = add(marked, std::log(dual[i]) + length[i] + orientation);
+            }
+            const Real physical = solo[0] + solo[1] + dual[0] + dual[1];
+            if (!physical) return {fixed, 0, vacant + active};
+            if (!unbroken) return {fixed, active, vacant};
+            const auto split = std::min(std::log(physical), marked);
+            const auto stay = std::log(unbroken);
+            const auto total = add(stay, split);
+            return {fixed, active*std::exp(split-total), vacant + active*std::exp(stay-total)};
+        }
+    };
+    Contact contact(u64 c, u64 a, u64 b, long double left, long double right) {
+        Contact z;
+        if (!a || !b) return z;
+        const auto h = std::min(a, b);
+        if (c > h) throw std::logic_error("contact exceeds its shoulders");
+        probability(c, a, b, left, right);
+        auto side = [&](int i, const Law& law, long double source, long double other) {
+            const auto mature = c <= h / 2 ? source * other * empty[c] : 0;
+            z.fixed += mature * law.mass[0] / 2;
+            z.vacant += (1 - mature) * law.mass[0] / 2;
+            z.active += law.tail[1] / 2;
+            const auto last = std::max<u64>(1, c);
+            const auto through = source * law.tail[last] / 2;
+            z.solo[i] = through * (1 - other);
+            z.dual[i] = through * other;
+            // Sum complements before adding: tiny probabilities of a broken
+            // coincidence can matter when the length odds are also small.
+            z.unbroken += (1 - source) * law.tail[1] / 2;
+            for (u64 k = 1; k < last; ++k) {
+                const auto pair = c - k <= h / 2 ? other * empty[c - k] : 0;
+                const auto w = source * law.mass[k] / 2;
+                z.dual[i] += w * pair;
+                z.unbroken += w * (1 - pair);
+            }
+        };
+        side(0, a <= b ? lower : upper, left, right);
+        side(1, b <= a ? lower : upper, right, left);
+        return z;
+    }
+
+    // Current can hide a whole interval. One precursor count and one pair
+    // of disjoint mature prefixes must permit every bond in the interval,
+    // so feasibility depends only on its largest height. The posterior
+    // median excursion minimizes expected symmetric difference in support.
+    u64 obscured(u64 c, u64 a, u64 b, long double left, long double right) {
+        const auto p = probability(c, a, b, left, right);
+        const auto h = std::min(a, b);
+        const auto inactive = (lower.mass[0] + (a == b ? lower : upper).mass[0]) / 2;
+        auto includes = [&](u64 d) {
+            auto q = probability(d, a, b, left, right);
+            if (d <= h / 2) q -= left * right * empty[d] * inactive;
+            return q > p - q;
+        };
+        if (!includes(c)) return UINT64_MAX;
+        u64 lo = c, hi = h;
+        while (lo < hi) {
+            const auto mid = hi - (hi - lo) / 2;
+            if (includes(mid)) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
+};
 
 // The observed end counts l and r can share at most c units of flow.
 // The minimal union thus has l+r-c slots. Each terminal population is
@@ -548,6 +801,7 @@ struct Filtration {
 };
 
 struct Route {
+    vector<pair<int,int>> full;
     vector<u32> path;
     vector<int> origin;
     vector<int64_t> depth;
@@ -601,8 +855,60 @@ struct Saddles {
         }
         return signal;
     }
-    static void separate(const Graph& g,const Current& f,const Route& t,Partition& map,
-                         size_t other,size_t borders) {
+    // Each proposal references an immutable route until the graph is
+    // partitioned. Evaluate its length evidence independently, then write
+    // graph changes in trail order; no shared map is mutated by a worker.
+    struct Proposal {
+        const Route* trail;
+        Bond cut;
+        int a, b, begin, end;
+        u64 head, foot;
+        Exposure::Contact prior;
+        long double direction;
+        bool moved;
+        Ownership state{};
+
+        void evaluate(long double rate) {
+            // An absolute majority at the measured seam fixes both medians.
+            if (prior.fixed > 1 - prior.fixed) return;
+            if (!prior.active) { state = {prior.fixed, 0, prior.vacant}; return; }
+            const int n = (int)trail->depth.size() + K - 2;
+            const auto lengths = Censored::evidence(n, a, std::min(n,b), (int)(cut.center()/2),
+                                                    begin, end, trail->full, rate);
+            state = prior.posterior(lengths, direction);
+            // The exact-seam atom is defined at the measured contact. At
+            // any other location a compatible overlap has to be inferred.
+            if (moved) { state.spread += state.exact; state.exact = 0; }
+        }
+        void apply(const Graph& g, const Current& f, Partition& map) const {
+            if (!state.separate()) return;
+            const auto& t = *trail;
+            const u32 u = t.path[cut.j];
+            const int j = cut.i - t.origin[cut.j];
+            if (j == g.nk(u)) {
+                const u32 x = t.path[cut.j + 1];
+                map.blocked[edge_key(u,x)] = map.blocked[edge_key(x^1u,u^1u)] = true;
+                return;
+            }
+            const int n = g.nk(u);
+            const int lo = (int)std::max<int64_t>(1, (int64_t)a - t.origin[cut.j] - (K - 1));
+            const int hi = std::min(n - 1, b - t.origin[cut.j]);
+            if (lo > j || hi < j) throw std::logic_error("unavailable contact");
+            auto& dest = map.parts[u>>1].cuts;
+            if (u & 1u) dest.push_back({n-j,n-hi,n-lo,{}});
+            else dest.push_back({j,lo,hi,{}});
+            auto& z = dest.back();
+            z.state = state;
+            // n observed word starts span n-1 bonds.
+            z.gap = std::max(1., f.reach(K) - 1);
+            z.head = (u & 1u) ? foot : head;
+            z.foot = (u & 1u) ? head : foot;
+        }
+    };
+    template <class Direction>
+    static void propose(const Graph& g,const Current& f,const Route& t,vector<Proposal>& proposals,
+                         size_t other,size_t borders,Exposure& exposure,Direction direction) {
+        Cleavage::ProfileRun sign;
         const auto sites=sample(g,f,t);
         auto h=peaks(sites);
         const auto& d=t.domains;
@@ -616,36 +922,60 @@ struct Saddles {
         for(size_t k=0;k<=d.size();++k){
             const int a=k?d[k-1].b:0;
             const int b=k<d.size()?d[k].a:INT_MAX;
-            const long double paired=marked(k?d[k-1].evidence:0)*marked(k<d.size()?d[k].evidence:0);
+            const auto left=marked(k?d[k-1].evidence:0);
+            const auto right=marked(k<d.size()?d[k].evidence:0);
+            // Even a perfect mark cannot improve the conservative score
+            // past its physical-only bound. With equal error costs this lets
+            // us skip an interval whose strongest physical score cannot win.
+            // First identify the strongest physical saddle, independently
+            // of the lengths and signs that will be scored there.
             size_t best=SIZE_MAX;
             long double mark=0;
             for(;i<sites.size() && sites[i].center()<=2LL*b;++i){
                 const auto& q=sites[i];
                 if(q.center()<2LL*a || q.i+K-1<a || q.i+q.skip>b)continue;
-                const auto empty=disjoint(q.current,q.current,std::min(h[i][0],h[i][1]));
-                // A break requires both a plausible pair of coding
-                // messages and evidence that support need not overlap.
-                // Treat the two as independent for this allocation score;
-                // incorrect severing and incorrect joining have equal loss.
-                const long double p=paired*empty;
+                if(!exposure.possible(q.current,h[i][0],h[i][1],left,right))continue;
+                const long double p=exposure.probability(q.current,h[i][0],h[i][1],left,right);
                 const long double e=p-(1-p);
                 if(e>mark || (best!=SIZE_MAX && e==mark && k==d.size())){mark=e;best=i;}
             }
             if(best==SIZE_MAX)continue;
-            const auto& cut=sites[best];
-            const u32 u=t.path[cut.j];const int j=cut.i-t.origin[cut.j];
-            if(j==g.nk(u)){
-                const u32 x=t.path[cut.j+1];
-                map.blocked[edge_key(u,x)]=map.blocked[edge_key(x^1u,u^1u)]=true;
-            }else{
-                const int n=g.nk(u);
-                const int lo=(int)std::max<int64_t>(1,(int64_t)a-t.origin[cut.j]-(K-1));
-                const int hi=std::min(n-1,b-t.origin[cut.j]);
-                if(lo>j || hi<j)throw std::logic_error("unavailable contact");
-                auto& dest=map.parts[u>>1].cuts;
-                if(u&1u)dest.push_back({n-j,n-hi,n-lo,{}});
-                else dest.push_back({j,lo,hi,{}});
+            const auto u0 = h[best][0], v0 = h[best][1], c = sites[best].current;
+            const auto prior = exposure.contact(c, u0, v0, left, right);
+            const int n = (int)t.depth.size() + K - 2;
+            const int begin = k ? d[k-1].a : 0, end = k < d.size() ? d[k].b : n;
+            const auto measured = best;
+            long double orientation = 0;
+            // The fixed atom has no precursor. If it already holds a
+            // majority of all trials, neither the decision nor any median
+            // can move, even if all the remaining evidence were one-sided.
+            if (prior.active && prior.fixed <= 1 - prior.fixed) {
+                const auto ceiling = exposure.obscured(c, u0, v0, left, right);
+                auto eligible = [&](size_t j) {
+                    const auto& x = sites[j];
+                    return x.center() >= 2LL*a && x.center() <= 2LL*b && x.i+K-1 >= a &&
+                           x.i+x.skip <= b && x.current <= ceiling;
+                };
+                size_t l = best, r = best;
+                if (ceiling != UINT64_MAX) {
+                    while (l && eligible(l-1)) --l;
+                    while (r+1 < sites.size() && eligible(r+1)) ++r;
+                }
+                // Minimize maximum displacement across the still possible
+                // interval. Among ties keep the observed saddle closest.
+                const auto middle = sites[l].center() + sites[r].center();
+                auto cost = [&](size_t j) {
+                    return std::make_pair(std::abs(2*sites[j].center()-middle),
+                                          std::abs(sites[j].center()-sites[measured].center()));
+                };
+                for (size_t j = l; j <= r; ++j) if (cost(j) < cost(best)) best = j;
+                if (sign.cumulative.empty()) sign = direction();
+                auto logit = -std::numeric_limits<long double>::infinity();
+                for (size_t j = l; j <= r; ++j)
+                    logit = Censored::logadd(logit, sign.change(begin,(int)(sites[j].center()/2),end));
+                orientation = logit - std::log((long double)(r-l+1));
             }
+            proposals.push_back({&t, sites[best], a, b, begin, end, u0, v0, prior, orientation, best != measured});
         }
     }
 };
@@ -723,6 +1053,23 @@ static inline void partition(const Graph& g,Fragments& joined,const Current& flo
         }
         if ((size_t)at+1!=t.depth.size()) throw std::logic_error("trail extent mismatch");
     }
+    // Retain complete physical inserts separately from partial visits.
+    // Only untrimmed, joined pairs following one trail throughout provide
+    // a length and an ordered pair of endpoints.
+    auto mark_frame=[&](const Frag& f){
+        if(f.p.empty()||f.us||f.ue)return;
+        auto [r,off,side]=block[f.p.front()>>1];
+        if(r==UINT32_MAX)return;
+        for(size_t j=1;j<f.p.size();++j)if(out[f.p[j-1]]!=f.p[j])return;
+        u32 u=f.p.front(),v=f.p.back();
+        auto [r2,end,opposite]=block[v>>1];
+        const bool fw=(u&1)==side;
+        if(r!=r2||((v&1)==opposite)!=fw)throw std::logic_error("inconsistent insert orientation");
+        int a=fw?off+f.s:end+g.nk(v)-f.e-1;
+        int b=fw?end+f.e+K-1:off+g.nk(u)-f.s+K-2;
+        if(b<a||a<0||b>=(int)candidates[r].depth.size()+K-2)throw std::logic_error("partial physical path");
+        candidates[r].full.emplace_back(a,b+1);
+    };
     // Only trails with a marker need basewise arrays.
     auto add=[&](const Frag& f){
         for (size_t i=0;i<f.p.size();++i) {
@@ -739,6 +1086,7 @@ static inline void partition(const Graph& g,Fragments& joined,const Current& flo
     };
     if (!candidates.empty()) joined.scan([&](auto& a,auto& b,auto& st) {
         for (size_t i=0;i<st.size();++i) {
+            if (st[i] == 3) mark_frame(a[i]);
             if (st[i]) add(a[i]);
             if (st[i]==4) add(b[i]);
         }
@@ -746,10 +1094,34 @@ static inline void partition(const Graph& g,Fragments& joined,const Current& flo
     map.parts.resize(g.n());
     size_t total=0;
     for(const auto& t:candidates)total+=t.domains.size()-1;
-    for(auto& t:candidates){
-        std::partial_sum(t.depth.begin(),t.depth.end(),t.depth.begin());
-        Saddles::separate(g,flow,t,map,total-(t.domains.size()-1),2*(candidates.size()-1));
+    const auto rate = processing::supply(g, [&](u32 u,u32 v) {
+        return (double)flow.weight[u][Current::slot(g,u,v)];
+    });
+    Exposure exposure(rate);
+    vector<Saddles::Proposal> proposals;
+    for (auto& t : candidates) std::sort(t.full.begin(), t.full.end());
+    Cleavage law;
+    bool trained = false;
+    for (auto& t : candidates) {
+        std::partial_sum(t.depth.begin(), t.depth.end(), t.depth.begin());
+        Saddles::propose(g, flow, t, proposals, total - (t.domains.size()-1),
+                          2*(candidates.size()-1), exposure, [&]() {
+            if (!trained) {
+                law.learn(g, candidates, threads);
+                trained = true;
+            }
+            return law.orient(g,t);
+        });
     }
+#pragma omp parallel for schedule(dynamic) num_threads(threads)
+    for (size_t i=0; i<proposals.size(); ++i) {
+        const int id = wpe_tid();
+        if (errors[id]) continue;
+        try { proposals[i].evaluate(rate); }
+        catch (...) { errors[id] = std::current_exception(); }
+    }
+    for (const auto& e : errors) if (e) std::rethrow_exception(e);
+    for (const auto& p : proposals) p.apply(g, flow, map);
     map.index(g);
     map.share(g,joined);
 }

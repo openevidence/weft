@@ -16,7 +16,7 @@ from .pbx import (
     pseudobulk_from_pbx,
 )
 
-__version__ = "0.16.1"
+__version__ = "0.17.0"
 __all__ = [
     "MEU", "SegmentDAG", "LocusSolution",
     "solve_locus", "solve_locus_cpp", "solve_locus_python", "has_native_backend",

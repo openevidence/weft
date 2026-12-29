@@ -1,6 +1,7 @@
 """Panbiota (.pbx) single-cell ingestion & unified cell-matrix interoperability for WEFT."""
 from __future__ import annotations
 
+import gzip
 import os
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -104,7 +105,9 @@ def _load_cell_matrix_tsv(
     cols: list[int] = []
     vals: list[float] = []
 
-    with open(os.fspath(tsv_path), "r", encoding="utf-8") as fh:
+    p_str = os.fspath(tsv_path)
+    opener = gzip.open if p_str.lower().endswith(".gz") else open
+    with opener(p_str, "rt", encoding="utf-8") as fh:
         header = fh.readline()
         if not header:
             return PbxDataset(
@@ -189,7 +192,9 @@ def pbx_to_cell_matrix_tsv(
     assert ds.counts is not None
     X = ds.counts.tocsr()
     n_written = 0
-    with open(os.fspath(out_tsv), "w", encoding="utf-8") as out:
+    p_out = os.fspath(out_tsv)
+    opener = gzip.open if p_out.lower().endswith(".gz") else open
+    with opener(p_out, "wt", encoding="utf-8") as out:
         out.write("cell_barcode\ttranscript_id\tgene_id\tcount\n")
         indptr, indices, data = X.indptr, X.indices, X.data
         barcodes, g_ids, g_names = ds.barcodes, ds.gene_ids, ds.gene_names

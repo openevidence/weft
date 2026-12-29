@@ -29,6 +29,8 @@ ext_modules = [
             "src/weft/csrc/weft_pe_base.hpp",
             "src/weft/csrc/weft_pe_span.hpp",
             "src/weft/csrc/weft_pe_graph.hpp",
+            "src/weft/csrc/weft_pe_processing.hpp",
+            "src/weft/csrc/weft_pe_ends.hpp",
             "src/weft/csrc/weft_pe_flow.hpp",
             "src/weft/csrc/weft_pe_overlap.hpp",
             "src/weft/csrc/weft_pe_paths.hpp",

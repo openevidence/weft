@@ -1,7 +1,7 @@
 // WEFT Paired-End De Novo Engine — Evidence calibration, external disk transpose, Trie, Components, and Solver.
 // Unifies unstranded double-cover and native directed strandedness cleanly via EVEN/ODD dual vertices.
 #pragma once
-#include "weft_pe_graph.hpp"
+#include "weft_pe_processing.hpp"
 
 namespace wpe {
 
@@ -957,6 +957,17 @@ static size_t solve_all(const Graph& G, const Cfg& cf, const PathBook& book, vec
     A.build(cf);
     Components C(A);
     Marks marks(A);
+    // Projected evidence may have lost a flank when an RNA boundary was
+    // found. Reconstruct its complete junctions before seeding alternatives.
+    // The original observations still participate in extension and phasing.
+    auto count = [&](u32 u, u32 v) { return A.ed[A.edge((int)u, (int)v)].n; };
+    processing::assign_branches(G, count, [&](const vector<u32>& arm) {
+        for (size_t i = 1; i < arm.size(); ++i) {
+            const int e = A.edge((int)arm[i - 1], (int)arm[i]);
+            marks.done[e] = marks.done[A.mirror[e]] = 1;
+            if (i + 1 < arm.size()) marks.covered[arm[i] >> 1] = 1;
+        }
+    });
     vector<Work> work((size_t)cf.th);
     for (auto& x : work) x.seen.resize((G.n() + 63) / 64, 0);
     auto run = [&](int c, int th, int worker) {

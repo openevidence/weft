@@ -187,9 +187,16 @@ def _validate_category_codes(arr: np.ndarray, cats: Sequence[Any], name: str) ->
     return arr
 
 
-def _apply_categories(arr: np.ndarray, cats: Sequence[Any], name: str) -> np.ndarray:
-    codes = _validate_category_codes(arr, cats, name)
-    return np.asarray(cats, dtype=object)[codes]
+def _validate_categories_list(cats: Any, name: str) -> list[Any]:
+    if not isinstance(cats, list):
+        raise PbxError(f"{name}: 'categories' must be a list, got {type(cats).__name__}")
+    return cats
+
+
+def _apply_categories(arr: np.ndarray, cats: Any, name: str) -> np.ndarray:
+    cat_list = _validate_categories_list(cats, name)
+    codes = _validate_category_codes(arr, cat_list, name)
+    return np.asarray(cat_list, dtype=object)[codes]
 
 
 def _validate_shard_table(t: Any, n_rows: int, label: str) -> tuple[list[int], int, int]:
@@ -438,7 +445,14 @@ class PbxReader:
         if (zlib.crc32(packed) & 0xFFFFFFFF) != crc:
             raise PbxError(f"CRC-32 mismatch on block {name!r}")
         raw = _decompress(packed, codec, raw_sz)
-        return {a["name"]: _decode_array(raw, a) for a in arrays}
+        if not arrays:
+            raise PbxError(f"Block {name!r} has empty arrays list")
+        out: dict[str, Any] = {}
+        for a in arrays:
+            if not isinstance(a, dict) or not isinstance(a.get("name"), str):
+                raise PbxError(f"Malformed array entry in block {name!r}")
+            out[a["name"]] = _decode_array(raw, a)
+        return out
 
     @property
     def cell_columns(self) -> list[str]:
@@ -666,20 +680,23 @@ class PbxReader:
         svg_cats = self.blocks["gene/svg"].get("categories") if "gene/svg" in self.blocks else None
         detected = next(iter(self._read_block("gene/detected").values())) if "gene/detected" in self.blocks else None
 
+        if svg is not None and ("qval" not in svg or "category" not in svg):
+            raise PbxError("Block 'gene/svg' missing required 'qval' or 'category' array")
         if genes is not None:
             if load_counts:
                 X, sel = self.read_genes_csr(genes)
             else:
                 sel = self.resolve_gene_indices(genes)
                 X = None
+            sel_arr = np.asarray(sel, dtype=np.intp)
             g_names = [all_names[i] for i in sel]
             g_ids = [all_ids[i] for i in sel]
             var: dict[str, Any] = {"gene_name": g_names, "gene_id": g_ids}
             if detected is not None:
-                var["detected"] = detected[sel]
+                var["detected"] = detected[sel_arr]
             if svg is not None:
-                var["svg_qval"] = svg["qval"][sel]
-                cat_arr = svg["category"][sel]
+                var["svg_qval"] = svg["qval"][sel_arr]
+                cat_arr = svg["category"][sel_arr]
                 var["svg_category"] = _apply_categories(cat_arr, svg_cats, "gene/svg") if svg_cats is not None else cat_arr
             shape = (self.n_cells, len(sel))
         else:
@@ -716,8 +733,9 @@ class PbxReader:
             b = self.blocks[f"cell/{col}"]
             arr = next(iter(self._read_block(b["name"]).values()))
             if "categories" in b:
-                codes = _validate_category_codes(arr, b["categories"], b["name"])
-                obs_df[col] = pd.Categorical.from_codes(codes, b["categories"])
+                cat_list = _validate_categories_list(b["categories"], b["name"])
+                codes = _validate_category_codes(arr, cat_list, b["name"])
+                obs_df[col] = pd.Categorical.from_codes(codes, cat_list)
             elif isinstance(arr, np.ndarray) and arr.ndim > 1:
                 obsm["spatial" if col == "spatial" else f"X_{col}"] = arr
             else:
@@ -745,15 +763,19 @@ class PbxReader:
             sel = None
             g_names, g_ids = all_names, all_ids
 
+        sel_arr = np.asarray(sel, dtype=np.intp) if sel is not None else None
         var_df: dict[str, Any] = {"gene_name": g_names}
         if detected is not None:
-            var_df["detected"] = detected[sel] if sel is not None else detected
+            var_df["detected"] = detected[sel_arr] if sel_arr is not None else detected
         if svg is not None:
-            var_df["svg_qval"] = svg["qval"][sel] if sel is not None else svg["qval"]
-            cat_arr = svg["category"][sel] if sel is not None else svg["category"]
+            if "qval" not in svg or "category" not in svg:
+                raise PbxError("Block 'gene/svg' missing required 'qval' or 'category' array")
+            var_df["svg_qval"] = svg["qval"][sel_arr] if sel_arr is not None else svg["qval"]
+            cat_arr = svg["category"][sel_arr] if sel_arr is not None else svg["category"]
             if svg_cats is not None:
-                codes = _validate_category_codes(cat_arr, svg_cats, "gene/svg")
-                var_df["svg_category"] = pd.Categorical.from_codes(codes, svg_cats)
+                cat_list = _validate_categories_list(svg_cats, "gene/svg")
+                codes = _validate_category_codes(cat_arr, cat_list, "gene/svg")
+                var_df["svg_category"] = pd.Categorical.from_codes(codes, cat_list)
             else:
                 var_df["svg_category"] = pd.Categorical(cat_arr)
 
