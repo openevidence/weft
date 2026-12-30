@@ -34,11 +34,13 @@ struct Yield {  // what some transcripts get
     double whole = 0, fragments = 0, rate = 0, places = 0;
     void operator+=(const Yield& o) { whole += o.whole, fragments += o.fragments, rate += o.rate, places += o.places; }
 };
-// The rate and the depth of a transcript that gets so many fragments and whole molecules
-static Yield share(const Sample& S, double length, const double* n, double place, double whole, float& rate, float& cov) {
+// The rate, depth, and expected molecule count of a transcript that gets so many fragments and whole molecules
+static Yield share(const Sample& S, double length, const double* n, double place, double whole, float& rate, float& cov, double& est_counts) {
     const double places = S.places(length);
-    rate = (n[0] + n[1]) / (place * places + whole);
-    cov = (n[0] * S.fragment + n[1] * std::min(length, S.whole)) / length;
+    const double denom = place * places + whole;
+    est_counts = n[0] + n[1];
+    rate = denom > 0 ? (float)(est_counts / denom) : 0.0f;
+    cov = length > 0 ? (float)((n[0] * S.fragment + n[1] * std::min(length, S.whole)) / length) : 0.0f;
     return {n[1], n[0], rate, rate * places};
 }
 
@@ -216,12 +218,12 @@ class Amounts {
         Kinds several;
         Tally sure, all;
         bool large() const { return several.size() > 1 << 16; }  // enough for all threads
-        Yield solve(const Sample& S, const Away& law, double place, double whole, int th) {
+        Yield solve(const Sample& S, const Away& law, double place, double whole, int th, double prior = 1.0) {
             const int m = t.size();
             vector<double> x(m), rate(m);
             double most = 0;
-            for (int k = 0; k < m; ++k) x[k] = place * S.places(length[k]) + whole, most = std::max<double>(most, t[k]->rate);
-            for (int k = 0; k < m; ++k) rate[k] = most > 0 ? t[k]->rate + 1 / x[k] : 1.0;
+            for (int k = 0; k < m; ++k) x[k] = std::max(1e-12, place * S.places(length[k]) + whole), most = std::max<double>(most, t[k]->rate);
+            for (int k = 0; k < m; ++k) rate[k] = most > 0 ? t[k]->rate + prior / x[k] : 1.0;
             vector<double> like;
             several.each([&](const Kinds::One& s) {
                 for (auto& f : s) {
@@ -258,8 +260,8 @@ class Amounts {
                     for (int k = 0; k < m; ++k)
                         for (int w : {0, 1}) part[k][w] += got[k][w];
                 for (int k = 0; k < m; ++k) {
-                    value += (only[k][0] + only[k][1] + 1) * std::log(r[k]) - x[k] * r[k];
-                    next[k] = (part[k][0] + part[k][1] + 1) / x[k];
+                    value += (only[k][0] + only[k][1] + prior) * std::log(r[k]) - x[k] * r[k];
+                    next[k] = (part[k][0] + part[k][1] + prior) / x[k];
                 }
                 return value;
             };
@@ -303,7 +305,7 @@ class Amounts {
             });
             Yield y;
             for (int k = 0; k < m; ++k)
-                y += share(S, length[k], &part[k][0], place, whole, t[k]->rate, t[k]->cov);
+                y += share(S, length[k], &part[k][0], place, whole, t[k]->rate, t[k]->cov, t[k]->est_counts);
             return y;
         }
     };
@@ -487,12 +489,13 @@ class Amounts {
         Away law(ends);
         const double usual[2] = {ends.breaks(0, 1), ends.breaks(1, 1)};
         // fragments and whole molecules are taken from the sample at different rates: how different is found in turns
+        const double prior = cf.estimate_only ? 1e-6 : 1.0;
         double place = 1, whole = 0;
         for (int round = 0; round < 8; ++round) {
             vector<Yield> y(G.size());
             const size_t large = std::partition_point(G.begin(), G.end(), [](const Group& g) { return g.large(); }) - G.begin();
-            for (size_t g = 0; g < large; ++g) y[g] = G[g].solve(S, law, place, whole, cf.th);
-            each_of(G.size() - large, cf.th, [&](size_t g) { y[large + g] = G[large + g].solve(S, law, place, whole, 1); });
+            for (size_t g = 0; g < large; ++g) y[g] = G[g].solve(S, law, place, whole, cf.th, prior);
+            each_of(G.size() - large, cf.th, [&](size_t g) { y[large + g] = G[large + g].solve(S, law, place, whole, 1, prior); });
             Yield all;
             Tally t;
             for (auto& x : y) all += x;

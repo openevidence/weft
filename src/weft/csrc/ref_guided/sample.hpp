@@ -9,9 +9,11 @@ struct Cfg {
     int th = 8;            // threads
     int D = 9;             // differences below this many bases are wobble of the alignment, not structure
     int stranded = 0;      // the direction of the reads: 0 as they say, 1 that of the transcript, 2 the other one, 3 either
-    bool cells = false;    // are they of interest?
-    bool umis = false;     // are molecules counted by them?
+    bool cells = false;         // are they of interest?
+    bool umis = false;          // are molecules counted by them?
+    bool estimate_only = false; // -e: quantify transcripts in -G only without novel discovery
     string cell_tag = "CB", umi_tag = "UB";
+    string genome_path, htslib; // passed to htslib CRAM reader
 };
 
 struct Trust {  // probability that an intron of the reads is real
@@ -125,6 +127,7 @@ struct Sample {
     std::unique_ptr<Cells> cells;           // if they are of interest
     Guide guide;                            // an annotation, if one is given
     bool strandless = false;                // nothing tells the strand of the transcripts: all are written without one
+    double total_molecules = 0;             // mapped molecules (pairs + single reads) for FPKM normalization
     double piece = 200;          // mean length of a molecule that is no whole one, as far as it is seen
     double fragment = 200;       // the same for pairs and short reads
     double longest = 600;        // 99.5% of these are shorter
@@ -252,7 +255,7 @@ static void read_file(const string& path, int file, const Cfg& cf, Sample& S, Re
     Reads::Count C;
     vector<vector<Coded>> v;
     {
-        Bam B(path, cf.th);
+        Bam B(path, cf.th, cf.genome_path, cf.htslib);
         number = chromosomes(B, path, S);
         v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th, file).all(B, C);
     }
@@ -276,7 +279,8 @@ static void read_file(const string& path, int file, const Cfg& cf, Sample& S, Re
     if (C.silent > spliced) {
         LOG("%.0f of %.0f spliced alignments have no strand: neither a tag (XS or ts) nor the usual splice sites",
             C.silent, C.silent + spliced);
-        if (S.G.empty() && (!cf.stranded || cf.stranded == 3)) library.strand[0] = library.strand[1] = Library::FORWARD, S.strandless = true;
+        if (S.G.empty() && !cf.estimate_only && (!cf.stranded || cf.stranded == 3))
+            library.strand[0] = library.strand[1] = Library::FORWARD, S.strandless = true;
     }
     LOG("%zu alignments, %zu used", C.records, C.used);
     for (auto& p : v)
@@ -292,16 +296,30 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
     Sample S;
     Reads::Count C;
     if (cf.cells) S.cells.reset(new Cells(cf.cell_tag, cf.umi_tag, cf.umis));
-    for (auto& p : paths) chromosomes(Bam(p, cf.th), p, S);
+    for (auto& p : paths) chromosomes(Bam(p, cf.th, genome, cf.htslib), p, S);
+    const size_t n_bam_chroms = S.chrom.size();
+    if (!guide.empty()) {
+        S.guide.read(guide, S.number, S.chrom.size(), cf.estimate_only, [&](const string& cname, int min_len) {
+            const int k = (int)S.chrom.size();
+            S.number.emplace(cname, k);
+            S.chrom.push_back(cname);
+            S.size.push_back(min_len);
+            S.read.push_back({});
+            S.other.push_back({});
+            return k;
+        });
+    }
     if (!genome.empty()) {
         S.G.open(genome, S.chrom);
-        for (size_t c = 0; c < S.chrom.size(); ++c)
+        for (size_t c = 0; c < n_bam_chroms; ++c)
             if (S.G.size(c) && S.G.size(c) != S.size[c])
                 fail("chromosome " + S.chrom[c] + " has another length in the genome");
+        for (size_t c = n_bam_chroms; c < S.chrom.size(); ++c)
+            if (S.G.size(c) > S.size[c]) S.size[c] = S.G.size(c);
     }
-    if (!guide.empty()) S.guide.read(guide, S.number, S.chrom.size());
     for (size_t k = 0; k < paths.size(); ++k) read_file(paths[k], k, cf, S, C);
     if (paths.size() > 1) gather(S.read, cf.cells, cf.th);
+    S.total_molecules = (double)C.pairs + (double)C.single;
     const auto& l = C.length;
     const double shown = std::accumulate(l.begin(), l.end(), 0.0);
     if (shown > 0) {

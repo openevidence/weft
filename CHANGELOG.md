@@ -1,3 +1,12 @@
+## v0.17.1 (2026-12-30)
+
+### Added & Fixed
+- **Oriented strands on default STAR BAMs (no `XS`/`ts` tags):** `--ref` now infers canonical splice-site strand (`GT-AG`/`GC-AG`/`AT-AC` vs reverse complements) even when `SEQ=*`, `-G` resolves splice-site strand from annotated introns when `--ref` is omitted, and running without `--ref`, `-G`, `XS`/`ts`, or `--stranded forward|reverse` fails closed with an actionable error instead of silently emitting `strand='.'` on spliced transcripts.
+- **Native GFF3 `-G` guide annotation support:** `-G` natively parses GFF3 (plain or `.gz`, including `gene -> mRNA -> exon` hierarchy, multi-parent shared exons `Parent=tx1,tx2`, RFC 3986 `%XX` decoding, RefSeq/Ensembl/GENCODE/SCANSION dialects, and `##FASTA` terminators) alongside GTF.
+- **Zero-spill native multi-threaded CRAM/SAM streaming:** CRAM, SAM, and `.sam.gz` inputs stream directly in C++20 through `htslib` (`hts_set_threads`) over an in-memory OS pipe with zero temporary `.bam` files written to `/tmp`, and `.fa.gz` references stream natively without `/tmp` decompression.
+- **Multi-sample cohort merge (`weft merge`), reference-only quantification (`-e`), and `tximport`/Ballgown tables (`-A`/`-B`):** Added permutation-invariant `weft merge` (supporting per-sample GTF/GFF3 inputs, `mergelist.txt` manifests, and `-G` annotation preservation), `-e` reference-only accelerated-EM quantification preserving exact `gene_id`/`transcript_id`, `FPKM`/`est_counts`/`gene_name`/exon `cov` GTF attributes, StringTie-compatible `-A` gene abundance TSVs, and full 5-table `-B` Ballgown / Bioconductor `tximport(type="stringtie")` output.
+- **Public reproducibility script:** Added self-contained `benchmarks/reproduce.py` (`--quick` and `--all --data-dir ./data`) linked from `README.md`.
+
 ## v0.17.0 (2026-12-29)
 
 ### Changed
