@@ -1,7 +1,5 @@
 # WEFT
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/weft/blob/main/paper/WEFT.pdf)
-
 WEFT (`weft-asm`) is a single transcriptome assembler that works without dataset-specific tuning across short reads, long reads, hybrid libraries, single-cell RNA-seq, and *de novo* assembly. One C++20/OpenMP engine handles reference-guided, annotation-guided, and reference-free assembly, and it also reads Panbiota `.pbx` single-cell files natively.
 
 ![WEFT benchmarks: reference-guided, annotation-guided, de novo, and speed/memory/DNA specificity](figures/weft_benchmarks.png)
@@ -75,7 +73,7 @@ WEFT measures sequencing errors, splice-site reliability, transcript ends, and u
 
 ## Citation and license
 
-Full release notes, archived benchmark tables, and detailed limitations live in [CHANGELOG.md](CHANGELOG.md). An overview of the original design is available in [paper/WEFT.pdf](paper/WEFT.pdf).
+Full release notes, archived benchmark tables, and detailed limitations live in [CHANGELOG.md](CHANGELOG.md).
 
 ```bibtex
 @software{tarashansky2026weft,
