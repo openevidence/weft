@@ -4192,6 +4192,52 @@ int weft_ref_assemble_c(
     }
 }
 
+int weft_ref_assemble_v2_c(
+    int n_bams,
+    const char** bam_paths,
+    const char* out_gtf,
+    const char* ref_fasta,
+    const char* out_fasta,
+    int stranded_mode,
+    int threads,
+    int use_umi,
+    const char* umi_tag,
+    const char* cb_tag,
+    const char* guide_gtf,
+    const char* out_cell_matrix,
+    int estimate_only,
+    const char* out_gene_abund,
+    const char* out_ballgown_dir,
+    const char* htslib_path,
+    int* out_n_tx
+) {
+    try {
+        if (n_bams <= 0 || !bam_paths || !out_gtf) return -1;
+        std::vector<std::string> bams;
+        bams.reserve(n_bams);
+        for (int i = 0; i < n_bams; ++i) {
+            if (!bam_paths[i]) return -1;
+            bams.emplace_back(bam_paths[i]);
+        }
+        std::string rf = ref_fasta ? std::string(ref_fasta) : std::string();
+        std::string ofa = out_fasta ? std::string(out_fasta) : std::string();
+        std::string ut = (umi_tag && umi_tag[0]) ? std::string(umi_tag) : std::string("UB");
+        std::string ct = (cb_tag && cb_tag[0]) ? std::string(cb_tag) : std::string("CB");
+        std::string gg = guide_gtf ? std::string(guide_gtf) : std::string();
+        std::string ocm = out_cell_matrix ? std::string(out_cell_matrix) : std::string();
+        std::string oga = out_gene_abund ? std::string(out_gene_abund) : std::string();
+        std::string obg = out_ballgown_dir ? std::string(out_ballgown_dir) : std::string();
+        std::string hts = htslib_path ? std::string(htslib_path) : std::string();
+        const int eff_threads = weft::denovo_threads(threads);
+        return weft::rg::run(bams, std::string(out_gtf), rf, ofa, stranded_mode, eff_threads,
+                             use_umi != 0, ut, ct, gg, ocm, out_n_tx,
+                             estimate_only != 0, oga, obg, hts);
+    } catch (...) {
+        weft::rg::last_error_buf() = "unexpected C++ exception in reference-guided assembler";
+        return -5;
+    }
+}
+
 const char* weft_ref_last_error() {
     return weft::rg::last_error();
 }

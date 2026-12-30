@@ -8,6 +8,7 @@ import time
 from . import __version__
 from .annotate import annotate_with_parallax
 from .denovo_graph import assemble_denovo
+from .merge import merge_transcripts
 from .pbx import PbxError, PbxReader, pbx_to_cell_matrix_tsv, pseudobulk_from_pbx
 from .ref_graph import assemble_reference
 
@@ -29,11 +30,21 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--out-fasta", help="Optional transcript FASTA output in reference-guided mode (requires --ref)")
     a.add_argument("--stranded", choices=["auto", "unstranded", "forward", "reverse"], default="auto")
     a.add_argument("--umi", action="store_true", help="Enable native UMI consensus-union deduplication (UB/RX tags)")
-    a.add_argument("-G", "--guide-gtf", default=None, help="Annotation (GTF): its transcripts are looked for in the reads, and others are reported beside them")
+    a.add_argument("-G", "--guide-gtf", default=None, help="Annotation (GTF or GFF3, plain or gzipped): its transcripts are looked for in the reads, and others are reported beside them")
+    a.add_argument("-e", "--estimate-only", action="store_true", help="Reference-only quantification mode (requires -G): quantify only annotated transcripts, preserving exact gene_id/transcript_id")
+    a.add_argument("-A", "--gene-abund", default=None, help="Optional per-gene abundance TSV output (Coverage, FPKM, TPM, est_counts)")
+    a.add_argument("-B", "--ballgown", nargs="?", const="__AUTO__", default=None, help="Optional Ballgown / tximport(type='stringtie') output directory (writes t_data.ctab, e_data.ctab, i_data.ctab, e2t.ctab, i2t.ctab)")
+    a.add_argument("-b", "--ballgown-dir", default=None, help="Alias for -B <dir> (Ballgown / tximport output directory)")
     a.add_argument("--cell-matrix", default=None, help="Optional sparse TSV output path for per-cell isoform counts")
     a.add_argument("-t", "--threads", type=int, default=0, help="Worker threads (0 = auto)")
     a.add_argument("--annotate-db", help="Optional protein FASTA database for zero-reference PARALLAX annotation")
     a.add_argument("--annotate-out", help="Output TSV path for PARALLAX annotations")
+
+    m = sub.add_parser("merge", help="Merge per-sample GTF/GFF3 assemblies into a non-redundant cohort transcriptome (stringtie --merge equivalent)")
+    m.add_argument("inputs", nargs="+", help="Per-sample GTF/GFF3 files (plain or .gz) or a text manifest listing one path per line")
+    m.add_argument("-G", "--guide-gtf", default=None, help="Optional reference annotation (GTF or GFF3, plain or .gz) to preserve and annotate merged transcripts")
+    m.add_argument("-o", "--output", required=True, help="Output merged cohort GTF path (auto-gzipped if ending with .gz)")
+    m.add_argument("-l", "--label", default="WEFT", help="Gene/transcript ID prefix (default: WEFT)")
 
     ann = sub.add_parser("annotate", help="Annotate assembled transcripts via PARALLAX")
     ann.add_argument("-i", "--input", required=True, help="Assembled transcript FASTA")
@@ -79,26 +90,32 @@ def main(argv=None) -> int:
                 if not os.path.exists(bp):
                     print(f"[WEFT] Error: BAM/CRAM file not found: {bp}", file=sys.stderr)
                     return 2
+            bg_dir = args.ballgown_dir
+            if bg_dir is None and args.ballgown is not None:
+                bg_dir = (os.path.dirname(os.path.abspath(args.output)) or ".") if args.ballgown == "__AUTO__" else args.ballgown
             try:
                 txs = assemble_reference(
-                bam_paths=args.bam,
-                out_gtf=args.output,
-                ref_fasta=args.ref,
-                out_fasta=args.out_fasta,
-                use_umi=args.umi,
-                stranded=args.stranded,
-                guide_gtf=args.guide_gtf,
-                out_cell_matrix=args.cell_matrix,
-                threads=args.threads,
-            )
-            except (OSError, ValueError, FileNotFoundError) as exc:
+                    bam_paths=args.bam,
+                    out_gtf=args.output,
+                    ref_fasta=args.ref,
+                    out_fasta=args.out_fasta,
+                    use_umi=args.umi,
+                    stranded=args.stranded,
+                    guide_gtf=args.guide_gtf,
+                    out_cell_matrix=args.cell_matrix,
+                    threads=args.threads,
+                    estimate_only=args.estimate_only,
+                    out_gene_abund=args.gene_abund,
+                    out_ballgown_dir=bg_dir,
+                )
+            except (OSError, ValueError, FileNotFoundError, RuntimeError) as exc:
                 print(f"[WEFT] Error: {exc}", file=sys.stderr)
                 return 2
             dt = time.perf_counter() - t0
-            known = sum(bool(t.reference_id) for t in txs)
+            known = len(txs) if args.estimate_only else sum(bool(t.reference_id) for t in txs)
             of = f", {known} of them annotated" if args.guide_gtf else ""
             print(f"[WEFT] Ref-guided assembly complete: {len(txs)} transcripts{of} -> {args.output} ({dt:.2f}s)")
-            if args.guide_gtf and txs and not known:
+            if args.guide_gtf and not args.estimate_only and txs and not known:
                 print("[WEFT] Warning: none of the annotated transcripts were found. Are its chromosomes named as in the BAM file?", file=sys.stderr)
             if not txs:
                 from .core import _load_c_lib
@@ -146,6 +163,22 @@ def main(argv=None) -> int:
             ann_out = args.annotate_out or (os.path.splitext(args.output)[0] + ".parallax.tsv")
             anns = annotate_with_parallax(fa_for_ann, args.annotate_db, out_tsv=ann_out)
             print(f"[WEFT] PARALLAX annotation complete: {len(anns)} hits -> {ann_out}")
+        return 0
+
+    if args.cmd == "merge":
+        try:
+            txs = merge_transcripts(
+                gtf_paths=args.inputs,
+                out_gtf=args.output,
+                guide_gtf=args.guide_gtf,
+                label=args.label,
+            )
+        except (OSError, ValueError, FileNotFoundError) as exc:
+            print(f"[WEFT] Error: {exc}", file=sys.stderr)
+            return 2
+        dt = time.perf_counter() - t0
+        n_genes = len({t.gene_id for t in txs})
+        print(f"[WEFT] Merged {len(txs)} non-redundant transcripts across {n_genes} loci -> {args.output} ({dt:.2f}s)")
         return 0
 
     if args.cmd == "annotate":

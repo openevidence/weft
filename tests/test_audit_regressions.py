@@ -194,7 +194,12 @@ def test_full_length_identical_reads_and_quantification_ratio():
 
 
 def test_unstranded_spliced_bam_without_xs_or_ref():
-    """Spliced BAM with no XS/ts tags and ref_fasta=None (default STAR output) assembles cleanly."""
+    """Default STAR BAM (no XS/ts tags): fails closed without --ref/-G/stranded, and recovers {+,-} strand with --ref."""
+    rng = np.random.default_rng(2026)
+    seq = list("".join(rng.choice(["A", "C", "G", "T"], size=5000)))
+    seq[400:402] = list("GT")
+    seq[898:900] = list("AG")
+    seq_s = "".join(seq)
     with tempfile.TemporaryDirectory() as td:
         bam = os.path.join(td, "star_no_xs.bam")
         gtf = os.path.join(td, "out.gtf")
@@ -205,23 +210,32 @@ def test_unstranded_spliced_bam_without_xs_or_ref():
                 off = i % 8
                 a = pysam.AlignedSegment()
                 a.query_name = f"r_{i}"
-                a.query_sequence = "A" * (400 - off)
+                qseq = seq_s[200 + off:400] + seq_s[900:1100]
+                a.query_sequence = qseq
                 a.flag = 0 if (i % 2 == 0) else 16
                 a.reference_id = 0
                 a.reference_start = 200 + off
                 a.mapping_quality = 60
                 a.cigar = [(0, 200 - off), (3, 500), (0, 200)]
-                a.query_qualities = pysam.qualitystring_to_array("I" * (400 - off))
+                a.query_qualities = pysam.qualitystring_to_array("I" * len(qseq))
                 a.set_tag("NM", 0)
                 out.write(a)
         pysam.sort("-o", bam, u)
         pysam.index(bam)
         os.remove(u)
 
-        txs = assemble_reference(bam, gtf, ref_fasta=None)
+        # Without --ref, -G, or --stranded forward|reverse, fail closed instead of silently writing strand='.'
+        with pytest.raises(ValueError, match=r"(?i)--ref|XS|strand"):
+            assemble_reference(bam, gtf, ref_fasta=None)
+
+        # With --ref carrying canonical GT..AG splice sites, recover exact + strand
+        ref = os.path.join(td, "ref.fa")
+        with open(ref, "w") as rf:
+            rf.write(">chr1\n" + seq_s + "\n")
+        txs = assemble_reference(bam, gtf, ref_fasta=ref)
         assert len(txs) == 1
         assert len(txs[0].exons) == 2
-        assert txs[0].strand == "."
+        assert txs[0].strand == "+"
 
 
 def test_unspliced_background_null_1x_2x_5x():

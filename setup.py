@@ -70,7 +70,7 @@ ext_modules = [
             "src/weft/csrc/ref_guided/cells.hpp",
             "src/weft/csrc/ref_guided/engine.hpp",
         ],
-        libraries=["z"],
+        libraries=["z", "dl"] if sys.platform.startswith("linux") else ["z"],
         language="c++",
         extra_compile_args=extra_compile_args,
         extra_link_args=extra_link_args,

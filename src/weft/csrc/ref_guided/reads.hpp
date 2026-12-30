@@ -178,6 +178,7 @@ class Reads {
     };
     const Bam& B;
     const Genome& G;
+    const Guide& guide;
     const vector<int>& number;  // of the chromosomes in the genome
     const Mend mend;            // introns that the aligner put beside annotated ones
     Cells* const cells;         // if they are of interest
@@ -256,6 +257,16 @@ class Reads {
             const int l = two(b[i].second), r = two(b[i + 1].first - 2);
             more += ((l == GT || l == GC) && r == AG) || (l == AT && r == AC);
             more -= (l == CT && (r == AC || r == GC)) || (l == GT && r == AT);
+        }
+        return more > 0 ? 0 : more < 0 ? 1 : 2;
+    }
+    // the strand on which the introns of an alignment appear in the guide annotation
+    u8 guide_strand(int c, const Block* b, int n) const {
+        int more = 0;
+        for (int i = 0; i + 1 < n; ++i) {
+            const Block in(b[i].second, b[i + 1].first);
+            const bool f = guide.shows(c, 0, in), r = guide.shows(c, 1, in);
+            more += (f && !r) - (r && !f);
         }
         return more > 0 ? 0 : more < 0 ? 1 : 2;
     }
@@ -367,7 +378,10 @@ class Reads {
         if (x > from) S.block.push_back({from, x}), aligned += x - from;
         S.right.resize(S.block.size(), UNTOLD);
         if (S.block.size() == o) return;
-        if ((known || (lies && a.other)) && !told) a.strand = strand(c, S.block.data() + o, S.block.size() - o);
+        if (!told && S.block.size() > o + 1) {
+            if (lies) a.strand = strand(c, S.block.data() + o, S.block.size() - o);
+            if (a.strand == 2 && !guide.empty()) a.strand = guide_strand(c, S.block.data() + o, S.block.size() - o);
+        }
         a.whole = !(flag & 1) && aligned > SHORT;
         a.tail = S.tail.size();
         if (known && bases >= Tail::IN) tails(c, cigar, n, seq, bases, wrong, o, a, S);
@@ -782,8 +796,8 @@ class Reads {
     int part(u64 name) const { return (name >> 8) % wait.size(); }
 
   public:
-    Reads(const Bam& B_, const Genome& G_, const Guide& guide, const vector<int>& number_, Cells* cells_, int D_, int th, int file_)
-        : B(B_), G(G_), number(number_), mend(G_, guide), cells(cells_), D(D_), file((u64)file_ % (1 << 14) * 4), wait(th) {}
+    Reads(const Bam& B_, const Genome& G_, const Guide& guide_, const vector<int>& number_, Cells* cells_, int D_, int th, int file_)
+        : B(B_), G(G_), guide(guide_), number(number_), mend(G_, guide_), cells(cells_), D(D_), file((u64)file_ % (1 << 14) * 4), wait(th) {}
     // The molecules of a file, by chromosome, and then those of other alignments than the first one of a read
     vector<vector<Coded>> all(Bam& file, Count& total) {
         const int th = wait.size();

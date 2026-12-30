@@ -264,6 +264,16 @@ def _load_c_lib():
                     ctypes.POINTER(ctypes.c_int),
                 ]
                 lib.weft_ref_assemble_c.restype = ctypes.c_int
+                if hasattr(lib, "weft_ref_assemble_v2_c"):
+                    lib.weft_ref_assemble_v2_c.argtypes = [
+                        ctypes.c_int, ctypes.POINTER(ctypes.c_char_p),
+                        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ctypes.POINTER(ctypes.c_int),
+                    ]
+                    lib.weft_ref_assemble_v2_c.restype = ctypes.c_int
                 if hasattr(lib, "weft_ref_last_error"):
                     lib.weft_ref_last_error.argtypes = []
                     lib.weft_ref_last_error.restype = ctypes.c_char_p

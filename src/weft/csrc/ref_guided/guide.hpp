@@ -1,4 +1,5 @@
-// An annotation: transcripts that are known already. The sample may show some of them, and others that are not in it.
+// An annotation: transcripts that are known already (GTF or GFF3, plain or gzipped).
+// The sample may show some of them, and others that are not in it.
 #pragma once
 #include "molecules.hpp"
 
@@ -91,10 +92,18 @@ class Guide {
         string gene, transcript, symbol;
     };
 
+    struct Entry {  // Full transcript definition preserved in -e (--estimate-only) mode
+        int chrom = 0, strand = 0;
+        vector<Block> exon;  // 0-based half-open [start, end) along the chromosome
+        string gene_id, transcript_id, gene_name, ref_gene_id, reference_id;
+    };
+    vector<Entry> entries;
+
   private:
     vector<Strand> strand;  // of the chromosomes, both of each
     Kept names;             // of the genes, of their transcripts, and once more of the genes as people call them
-    static string attribute(const string& all, const char* name) {  // of a line: name "value"
+
+    static string attribute(const string& all, const char* name) {  // GTF: name "value"
         const size_t n = strlen(name);
         for (size_t i = 0; (i = all.find(name, i)) != string::npos; i += n) {
             if ((i && all[i - 1] != ' ' && all[i - 1] != ';') || all.compare(i + n, 2, " \"")) continue;
@@ -104,11 +113,77 @@ class Guide {
         return "";
     }
 
+    static int hexval(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    }
+
+    static string gff3_unescape(const string& s) {
+        if (s.find('%') == string::npos) return s;
+        string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+                const int hi = hexval(s[i + 1]), lo = hexval(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back((char)((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    static string trim(const string& s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+        return s.substr(a, b - a);
+    }
+
+    // Raw (un-decoded) GFF3 key=value lookup so comma-separated multi-values can be split before decoding.
+    static string gff3_raw(const string& all, const char* name) {
+        const size_t n = strlen(name);
+        size_t pos = 0;
+        while (pos < all.size()) {
+            while (pos < all.size() && (all[pos] == ';' || all[pos] == ' ' || all[pos] == '\t')) ++pos;
+            size_t end = all.find(';', pos);
+            if (end == string::npos) end = all.size();
+            if (end > pos + n && all[pos + n] == '=' && all.compare(pos, n, name) == 0) {
+                return trim(all.substr(pos + n + 1, end - (pos + n + 1)));
+            }
+            pos = end + 1;
+        }
+        return "";
+    }
+
+    static string gff3_attr(const string& all, const char* name) {
+        return gff3_unescape(gff3_raw(all, name));
+    }
+
+    static vector<string> split_comma(const string& raw) {
+        vector<string> out;
+        size_t pos = 0;
+        while (pos <= raw.size()) {
+            size_t c = raw.find(',', pos);
+            if (c == string::npos) c = raw.size();
+            string tok = gff3_unescape(trim(raw.substr(pos, c - pos)));
+            if (!tok.empty()) out.push_back(std::move(tok));
+            if (c == raw.size()) break;
+            pos = c + 1;
+        }
+        return out;
+    }
+
   public:
     bool empty() const { return strand.empty(); }
     const Strand& on(int chrom, int s) const { return strand[2 * chrom + s]; }
     bool shows(int chrom, int s, Block x) const {  // an intron, by its position along the chromosome
-        if (empty()) return false;
+        if (empty() || 2 * chrom + s >= (int)strand.size()) return false;
         if (s) x = {-x.second, -x.first};
         const auto& v = on(chrom, s);
         const auto p = v.find(x, 0);
@@ -118,7 +193,7 @@ class Guide {
     // Those of the one with these exons, by their positions along the chromosome; or none. Of several with the same introns
     // it is the one whose ends lie nearest
     Names called(int chrom, int s, const vector<Block>& exon) const {
-        if (empty()) return {};
+        if (empty() || 2 * chrom + s >= (int)strand.size()) return {};
         const Strand& K = on(chrom, s);
         vector<Block> in;
         for (size_t k = 0; k + 1 < exon.size(); ++k) in.push_back({exon[k].second, exon[k + 1].first});
@@ -151,18 +226,33 @@ class Guide {
         }
         return n;
     }
-    void read(const string& path, const std::unordered_map<string, int>& number, size_t chroms) {  // GTF
+
+    template <class EnsureChrom>
+    void read(const string& path, std::unordered_map<string, int>& number, size_t chroms,
+              bool keep_all, EnsureChrom ensure_chrom) {  // GTF or GFF3, plain or gzipped
+        entries.clear();
         struct Close {
             void operator()(gzFile f) const { gzclose(f); }
         };
         std::unique_ptr<gzFile_s, Close> f(gzopen(path.c_str(), "rb"));
         if (!f) fail("cannot open " + path, CANNOT_OPEN);
-        struct Lines {
-            vector<Block> exon;
-            u32 called;
+
+        struct Meta {
+            string parent, gene_id, transcript_id, gene_name, name, ref_gene_id, reference_id;
+            bool is_gene = false;
         };
-        std::map<pair<int, string>, Lines> found;  // by strand of a chromosome and name of the transcript
-        vector<u8> names_;
+        struct RawTx {
+            vector<Block> exon;  // strand-oriented blocks (negated on reverse strand)
+            bool is_gff3 = false;
+            string gene_id, transcript_id, gene_name, ref_gene_id, reference_id;
+            u32 called = 0;
+        };
+
+        std::unordered_map<string, Meta> meta;        // GFF3 ID -> metadata (gene / mRNA / transcript)
+        std::unordered_map<string, Meta> gtf_tx_meta; // GTF transcript_id -> transcript-line metadata
+        std::unordered_map<string, string> gtf_gname; // GTF gene_id -> gene_name from gene lines
+        std::map<pair<int, string>, RawTx> found;     // by (2*chrom + strand, key_id)
+
         string line;
         vector<char> some(1 << 16);
         while (gzgets(f.get(), some.data(), some.size())) {
@@ -170,32 +260,200 @@ class Guide {
             if (!got) { line.clear(); continue; }
             line.append(some.data(), got);
             if (line.back() != '\n' && !gzeof(f.get())) continue;
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+            if (line.empty()) continue;
+            if (line[0] == '#') {
+                if (line.rfind("##FASTA", 0) == 0) break;
+                line.clear();
+                continue;
+            }
             vector<string> v;
-            for (size_t at = 0; line[0] != '#' && v.size() < 9;) {
+            v.reserve(9);
+            for (size_t at = 0; v.size() < 9;) {
                 const size_t end = std::min(line.find('\t', at), line.size());
                 v.push_back(line.substr(at, end - at));
                 if (end == line.size()) break;
                 at = end + 1;
             }
             line.clear();
-            if (v.size() < 9 || v[2] != "exon" || (v[6] != "+" && v[6] != "-")) continue;
-            const auto c = number.find(v[0]);
-            const string name = attribute(v[8], "transcript_id");
+            if (v.size() < 9 || (v[6] != "+" && v[6] != "-")) continue;
+
+            // Collect metadata on non-exon lines (GFF3 gene/mRNA/transcript hierarchy, or GTF transcript lines)
+            if (v[2] != "exon") {
+                if (v[2] == "CDS" || v[2] == "five_prime_UTR" || v[2] == "three_prime_UTR" ||
+                    v[2] == "start_codon" || v[2] == "stop_codon" || v[2] == "intron") continue;
+                const string gtf_tid = attribute(v[8], "transcript_id");
+                if (!gtf_tid.empty()) {
+                    if (v[2] == "transcript") {
+                        auto& m = gtf_tx_meta[gtf_tid];
+                        if (m.gene_id.empty()) m.gene_id = attribute(v[8], "gene_id");
+                        if (m.gene_name.empty()) m.gene_name = attribute(v[8], "gene_name");
+                        if (m.gene_name.empty()) m.gene_name = attribute(v[8], "ref_gene_name");
+                        if (m.ref_gene_id.empty()) m.ref_gene_id = attribute(v[8], "ref_gene_id");
+                        if (m.reference_id.empty()) m.reference_id = attribute(v[8], "reference_id");
+                    }
+                } else if (v[2] == "gene" && !attribute(v[8], "gene_id").empty()) {
+                    const string gg = attribute(v[8], "gene_id"), gn = attribute(v[8], "gene_name");
+                    if (!gn.empty()) gtf_gname.emplace(gg, gn);
+                } else {
+                    const string gff_id = gff3_attr(v[8], "ID");
+                    if (!gff_id.empty() && (keep_all || number.count(v[0]))) {
+                        auto& m = meta[gff_id];
+                        const auto parents = split_comma(gff3_raw(v[8], "Parent"));
+                        if (!parents.empty() && m.parent.empty()) m.parent = parents[0];
+                        if (m.gene_id.empty()) m.gene_id = gff3_attr(v[8], "gene_id");
+                        if (m.transcript_id.empty()) m.transcript_id = gff3_attr(v[8], "transcript_id");
+                        if (m.gene_name.empty()) m.gene_name = gff3_attr(v[8], "gene_name");
+                        if (m.gene_name.empty()) m.gene_name = gff3_attr(v[8], "gene");
+                        if (m.gene_name.empty()) m.gene_name = gff3_attr(v[8], "gene_symbol");
+                        if (m.name.empty()) m.name = gff3_attr(v[8], "Name");
+                        if (m.ref_gene_id.empty()) m.ref_gene_id = gff3_attr(v[8], "ref_gene_id");
+                        if (m.reference_id.empty()) m.reference_id = gff3_attr(v[8], "reference_id");
+                        if (v[2].find("gene") != string::npos) m.is_gene = true;
+                    }
+                }
+                continue;
+            }
+
             char *e1 = nullptr, *e2 = nullptr;
             const long long raw1 = std::strtoll(v[3].c_str(), &e1, 10), raw2 = std::strtoll(v[4].c_str(), &e2, 10);
             const int s = v[6] == "-";
-            if (c == number.end() || name.empty() || e1 == v[3].c_str() || *e1 != '\0' || e2 == v[4].c_str() || *e2 != '\0' ||
+            if (e1 == v[3].c_str() || *e1 != '\0' || e2 == v[4].c_str() || *e2 != '\0' ||
                 raw1 < 1 || raw2 < raw1 || raw2 > INT32_MAX / 2) continue;
+
+            int chrom_idx = -1;
+            const auto c = number.find(v[0]);
+            if (c != number.end()) {
+                chrom_idx = c->second;
+            } else if (keep_all) {
+                chrom_idx = ensure_chrom(v[0], (int)raw2);
+                chroms = std::max(chroms, (size_t)(chrom_idx + 1));
+            } else {
+                continue;
+            }
+
             const int from = (int)(raw1 - 1), to = (int)raw2;
-            const auto [x, first] = found.insert({{2 * c->second + s, name}, {{}, (u32)names_.size()}});
-            x->second.exon.push_back(s ? Block(-to, -from) : Block(from, to));
-            if (!first) continue;
-            for (const string& n : {attribute(v[8], "gene_id"), name, attribute(v[8], "gene_name")}) {
-                const u32 size = n.size();
-                names_.insert(names_.end(), (const u8*)&size, (const u8*)&size + 4), names_.insert(names_.end(), n.begin(), n.end());
+            const Block blk = s ? Block(-to, -from) : Block(from, to);
+
+            const string gtf_tid = attribute(v[8], "transcript_id");
+            if (!gtf_tid.empty()) {
+                auto [it, first] = found.insert({{2 * chrom_idx + s, gtf_tid}, RawTx{}});
+                it->second.exon.push_back(blk);
+                if (first) {
+                    it->second.is_gff3 = false;
+                    it->second.transcript_id = gtf_tid;
+                    it->second.gene_id = attribute(v[8], "gene_id");
+                    it->second.gene_name = attribute(v[8], "gene_name");
+                    if (it->second.gene_name.empty()) it->second.gene_name = attribute(v[8], "ref_gene_name");
+                    it->second.ref_gene_id = attribute(v[8], "ref_gene_id");
+                    it->second.reference_id = attribute(v[8], "reference_id");
+                }
+                continue;
+            }
+
+            // GFF3 exon: Parent=tx1[,tx2,...] (fallback transcript_id=...)
+            vector<string> parents = split_comma(gff3_raw(v[8], "Parent"));
+            if (parents.empty()) {
+                const string tid_attr = gff3_attr(v[8], "transcript_id");
+                if (!tid_attr.empty()) parents.push_back(tid_attr);
+            }
+            if (parents.empty()) continue;
+            const string ex_gid = gff3_attr(v[8], "gene_id");
+            const string ex_tid = gff3_attr(v[8], "transcript_id");
+            string ex_sym = gff3_attr(v[8], "gene_name");
+            if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene");
+            if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene_symbol");
+            const string ex_rgid = gff3_attr(v[8], "ref_gene_id");
+            const string ex_rtid = gff3_attr(v[8], "reference_id");
+
+            for (const string& pid : parents) {
+                auto [it, first] = found.insert({{2 * chrom_idx + s, pid}, RawTx{}});
+                it->second.exon.push_back(blk);
+                if (first) {
+                    it->second.is_gff3 = true;
+                    it->second.gene_id = ex_gid;
+                    it->second.transcript_id = ex_tid;
+                    it->second.gene_name = ex_sym;
+                    it->second.ref_gene_id = ex_rgid;
+                    it->second.reference_id = ex_rtid;
+                }
+            }
+        }
+
+        // Resolve names & serialize compactly into names_ (plus populate entries when keep_all)
+        vector<u8> names_;
+        for (auto& kv : found) {
+            const int cs = kv.first.first;
+            const string& key_id = kv.first.second;
+            RawTx& tx = kv.second;
+            if (!tx.is_gff3) {
+                const auto it = gtf_tx_meta.find(key_id);
+                if (it != gtf_tx_meta.end()) {
+                    if (tx.gene_id.empty()) tx.gene_id = it->second.gene_id;
+                    if (tx.gene_name.empty()) tx.gene_name = it->second.gene_name;
+                    if (tx.ref_gene_id.empty()) tx.ref_gene_id = it->second.ref_gene_id;
+                    if (tx.reference_id.empty()) tx.reference_id = it->second.reference_id;
+                }
+                if (tx.gene_name.empty() && !tx.gene_id.empty()) {
+                    const auto git = gtf_gname.find(tx.gene_id);
+                    if (git != gtf_gname.end()) tx.gene_name = git->second;
+                }
+            } else {
+                const Meta* pm = nullptr;
+                const Meta* gm = nullptr;
+                const auto pit = meta.find(key_id);
+                if (pit != meta.end()) {
+                    pm = &pit->second;
+                    if (!pm->parent.empty()) {
+                        const auto git = meta.find(pm->parent);
+                        if (git != meta.end()) gm = &git->second;
+                    }
+                }
+                if (tx.transcript_id.empty())
+                    tx.transcript_id = (pm && !pm->transcript_id.empty()) ? pm->transcript_id : key_id;
+                if (tx.gene_id.empty() && pm && !pm->gene_id.empty()) tx.gene_id = pm->gene_id;
+                if (tx.gene_id.empty() && gm && !gm->gene_id.empty()) tx.gene_id = gm->gene_id;
+                if (tx.gene_id.empty() && pm && !pm->parent.empty()) tx.gene_id = pm->parent;
+                if (tx.gene_id.empty()) tx.gene_id = tx.transcript_id;
+                if (tx.gene_name.empty() && pm && !pm->gene_name.empty()) tx.gene_name = pm->gene_name;
+                if (tx.gene_name.empty() && gm && !gm->gene_name.empty()) tx.gene_name = gm->gene_name;
+                if (tx.gene_name.empty() && gm && !gm->name.empty()) tx.gene_name = gm->name;
+                if (tx.gene_name.empty() && pm && pm->is_gene && !pm->name.empty()) tx.gene_name = pm->name;
+                if (tx.ref_gene_id.empty() && pm) tx.ref_gene_id = pm->ref_gene_id;
+                if (tx.reference_id.empty() && pm) tx.reference_id = pm->reference_id;
+            }
+            tx.called = (u32)names_.size();
+            for (const string& n : {tx.gene_id, tx.transcript_id, tx.gene_name}) {
+                const u32 sz = n.size();
+                names_.insert(names_.end(), (const u8*)&sz, (const u8*)&sz + 4);
+                names_.insert(names_.end(), n.begin(), n.end());
+            }
+            if (keep_all) {
+                Entry ent;
+                ent.chrom = cs / 2;
+                ent.strand = cs % 2;
+                ent.exon.reserve(tx.exon.size());
+                for (const Block& b : tx.exon) ent.exon.push_back(ent.strand ? Block(-b.second, -b.first) : b);
+                std::sort(ent.exon.begin(), ent.exon.end());
+                // Merge any overlapping/adjacent exons within the same transcript defensively
+                vector<Block> merged;
+                for (const Block& b : ent.exon) {
+                    if (merged.empty() || b.first > merged.back().second)
+                        merged.push_back(b);
+                    else
+                        merged.back().second = std::max(merged.back().second, b.second);
+                }
+                ent.exon.swap(merged);
+                ent.gene_id = tx.gene_id.empty() ? tx.transcript_id : tx.gene_id;
+                ent.transcript_id = tx.transcript_id;
+                ent.gene_name = tx.gene_name;
+                ent.ref_gene_id = tx.ref_gene_id;
+                ent.reference_id = tx.reference_id;
+                entries.push_back(std::move(ent));
             }
         }
         names = Kept(names_), vector<u8>().swap(names_);
+
         // introns; where such ones begin and end, and their names
         vector<std::map<vector<Block>, vector<pair<Block, u32>>>> all(2 * chroms);
         for (auto& x : found) {
@@ -236,6 +494,11 @@ class Guide {
         for (auto& t : strand) plain += t.plain.size();
         if (!many && !plain) strand.clear();  // one of other chromosomes is none
         LOG("%zu transcripts with introns are annotated, and %zu with one exon", many, plain);
+    }
+
+    void read(const string& path, const std::unordered_map<string, int>& number, size_t chroms) {
+        std::unordered_map<string, int> copy = number;
+        read(path, copy, chroms, false, [](const string&, int) { return -1; });
     }
 };
 
