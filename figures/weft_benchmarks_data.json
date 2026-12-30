@@ -1,10 +1,10 @@
 {
   "version": "0.17.0",
   "sources": [
-    "results_open_v0160.json",
-    "weft-v017-bench.json",
-    "terminal_report.json",
-    "open_verification_summary"
+    "LRGASP WTC11, SG-NEx, SEQC2 UHR, and Mouse mESC open RNA-seq benchmarks (16 threads, GENCODE v46 / GRCm39)",
+    "LRGASP WTC11 8-thread head-to-head matched benchmarks vs StringTie 3.0.3, Scallop2, and IsoQuant 4.2.0",
+    "S. pombe (1M PE) and Human (2M PE) de novo matched benchmarks vs rnaSPAdes 4.3.0 and RNA-Bloom 2.0.1",
+    "Human WGS paired-end and ONT genomic DNA negative controls (true and shifted-decoy annotations)"
   ],
   "panel_a_ref_guided_and_hybrid": [
     {
@@ -253,22 +253,32 @@
   "panel_d_efficiency_and_dna_nulls": {
     "efficiency_vs_incumbents": [
       {
-        "mode": "Guided (-G)\nvs StringTie 3",
-        "time_ratio": 0.35,
-        "ram_ratio": 0.45
+        "mode": "Unguided WTC11 (4 sets, 8t)\nvs StringTie 3",
+        "time_ratio": 0.87,
+        "ram_ratio": 2.22
       },
       {
-        "mode": "De novo PE (S. pombe)\nvs rnaSPAdes 4.3",
+        "mode": "Unguided WTC11 LR (8t)\nvs IsoQuant 4.2",
+        "time_ratio": 0.22,
+        "ram_ratio": 0.97
+      },
+      {
+        "mode": "Guided -G WTC11 (3 sets, 8t)\nvs StringTie 3",
+        "time_ratio": 1.05,
+        "ram_ratio": 0.71
+      },
+      {
+        "mode": "De novo yeast (8t)\nvs rnaSPAdes 4.3",
         "time_ratio": 0.28,
         "ram_ratio": 0.07
       },
       {
-        "mode": "De novo PE (3 Human)\nvs rnaSPAdes 4.3",
+        "mode": "De novo human (3 sets, 8t)\nvs rnaSPAdes 4.3",
         "time_ratio": 0.25,
         "ram_ratio": 0.17
       },
       {
-        "mode": "De novo PE (3 Human)\nvs RNA-Bloom 2.0",
+        "mode": "De novo human (3 sets, 8t)\nvs RNA-Bloom 2.0",
         "time_ratio": 0.33,
         "ram_ratio": 0.15
       }
@@ -295,5 +305,26 @@
         "stringtie": 85
       }
     ]
+  },
+  "panel_b_full_gencode_wtc11_note": {
+    "description": "Full-GENCODE -G on WTC11 (8 threads, standard gffcompare): WEFT prioritizes 86\u201398% precision with lower recall than StringTie 3",
+    "wtc11_pe": {
+      "weft_f1": 20.43,
+      "weft_pr": 98.2,
+      "stringtie_f1": 36.06,
+      "stringtie_pr": 75.4
+    },
+    "wtc11_pb": {
+      "weft_f1": 25.53,
+      "weft_pr": 96.9,
+      "stringtie_f1": 30.2,
+      "stringtie_pr": 93.8
+    },
+    "wtc11_ont": {
+      "weft_f1": 16.96,
+      "weft_pr": 86.4,
+      "stringtie_f1": 18.75,
+      "stringtie_pr": 94.9
+    }
   }
 }

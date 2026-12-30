@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Draw the WEFT benchmark figure used in the README.
 
-Every number, count and ratio in the figure is read from figure_data.json. The
-statements in the panel titles are checked against the same file before drawing,
-so a title that no longer matches the data stops the script.
+Every number, count and ratio in the figure is read from weft_benchmarks_data.json.
+The statements in the panel titles and notes are checked against the same file before
+drawing, so a statement that no longer matches the data stops the script.
 
-    python make_weft_benchmarks.py [--data figure_data.json] [--outdir .] [--font-dir DIR]
+    python make_weft_benchmarks.py [--data weft_benchmarks_data.json] [--outdir .] [--font-dir DIR]
 
 Writes weft_benchmarks.png and weft_benchmarks.svg. Needs only matplotlib. Text is
 set in Arial, Helvetica or Liberation Sans, whichever is found first; --font-dir adds
@@ -25,10 +25,11 @@ from matplotlib.patches import Patch, Rectangle
 from matplotlib.patheffects import withStroke
 
 HERE = Path(__file__).resolve().parent
-W, H, DPI = 14.0, 14.4, 250
+W, H, DPI = 14.0, 16.5, 250
 
 INK, MUTED, GRID, RULE = "#1F2933", "#5B6670", "#E7EAED", "#B8C0C8"
 BAND = "#F3F6F8"
+COSTLIER = "#FBF3EE"                 # backdrop of panel d where WEFT needs more than the rival
 WEFT, WEFT_LIGHT = "#00617F", "#7DB9CA"
 COLOR = {
     "WEFT": WEFT,
@@ -43,6 +44,7 @@ SIZE = {"WEFT": 10.5, "StringTie 3": 8.5, "IsoQuant 4.2": 7.4, "Scallop2": 9.2}
 
 BASE, SMALL, TITLE, LETTER = 13, 12, 15.5, 19
 HALO = [withStroke(linewidth=3, foreground="white")]      # keeps gridlines off the value labels
+HALO_COSTLIER = [withStroke(linewidth=3, foreground=COSTLIER)]
 
 # Names shown in the figure for the labels used in the data file. A label that is not
 # listed here raises KeyError, so a changed data file cannot be drawn under an old name.
@@ -56,7 +58,7 @@ SECTION_B = [
     ("Same reads, reduced annotation (mean of 3)", {
         "Thin 1-tx/gene\n(PB / R10 / R9 avg)": "1 isoform per gene",
         "Sparse chr19-only\n(PB / R10 / R9 avg)": "Chromosome 19 only"}),
-    ("Real human, 30% of isoforms held out", {
+    ("Real human, 30% held out (multi-protocol truth)", {
         "6 Real Human Sets\n(30% held out)": "Mean of 6 datasets"}),
 ]
 LABEL_C = {
@@ -69,12 +71,17 @@ LABEL_C = {
     "WTC11 ONT dRNA": "WTC11\nONT dRNA",
     "A549 ONT dRNA": "A549\nONT dRNA",
 }
-LABEL_D = {
-    "Guided (-G)\nvs StringTie 3": "With annotation, vs StringTie 3",
-    "De novo PE (S. pombe)\nvs rnaSPAdes 4.3": "De novo yeast, vs rnaSPAdes 4.3",
-    "De novo PE (3 Human)\nvs rnaSPAdes 4.3": "De novo human, vs rnaSPAdes 4.3",
-    "De novo PE (3 Human)\nvs RNA-Bloom 2.0": "De novo human, vs RNA-Bloom 2.0",
-}
+SECTION_D = [
+    ("Human WTC11, no annotation", {
+        "Unguided WTC11 (4 sets, 8t)\nvs StringTie 3": "vs StringTie 3 (4 sets)",
+        "Unguided WTC11 LR (8t)\nvs IsoQuant 4.2": "vs IsoQuant 4.2 (long reads)"}),
+    ("Human WTC11, with annotation (-G)", {
+        "Guided -G WTC11 (3 sets, 8t)\nvs StringTie 3": "vs StringTie 3 (3 sets)"}),
+    ("De novo, yeast and 3 human sets", {
+        "De novo yeast (8t)\nvs rnaSPAdes 4.3": "vs rnaSPAdes 4.3 (yeast)",
+        "De novo human (3 sets, 8t)\nvs rnaSPAdes 4.3": "vs rnaSPAdes 4.3 (human)",
+        "De novo human (3 sets, 8t)\nvs RNA-Bloom 2.0": "vs RNA-Bloom 2.0 (human)"}),
+]
 DNA = [
     ("Paired-end DNA reads", {"Human WGS PE (-G)": "True annotation",
                               "Human WGS PE (decoy -G)": "Decoy annotation"}),
@@ -180,7 +187,16 @@ def draw_a(fig, rows):
 
 
 # ---------------------------------------------------------------- panel b
-def draw_b(fig, rows):
+def span(values, digits):
+    """The range of a list of values, as in 17.0–25.5."""
+    return f"{min(values):.{digits}f}–{max(values):.{digits}f}"
+
+
+def recall(f1, precision):
+    return f1 * precision / (2 * precision - f1)
+
+
+def draw_b(fig, rows, full):
     data = {r["label"]: r for r in rows}
     assert set(data) == {k for _, m in SECTION_B for k in m}
     assert all(r["weft"] > max(v for v in (r["stringtie"], r["isoquant"]) if v is not None) for r in rows)
@@ -217,13 +233,24 @@ def draw_b(fig, rows):
     ax.set_xlabel("Exact intron-chain F1 (%)", labelpad=5)
     grid_x(ax)
 
+    # the same option scored against the complete annotation, where WEFT is behind
+    sets = [r for k, r in full.items() if k.startswith("wtc11_")]
+    assert len(sets) == 3 and all(r["weft_f1"] < r["stringtie_f1"] for r in sets)
+    assert all(recall(r["weft_f1"], r["weft_pr"]) < recall(r["stringtie_f1"], r["stringtie_pr"]) for r in sets)
+    f1, pr = ({t: [r[f"{t}_{k}"] for r in sets] for t in ("weft", "stringtie")} for k in ("f1", "pr"))
+    text_at(fig, 7.63, 6.7, "With full GENCODE as -G (WTC11, 8 threads), WEFT trails StringTie 3:",
+            fontsize=SMALL, color=MUTED)
+    text_at(fig, 7.63, 6.92, f"lower recall, F1 {span(f1['weft'], 1)} vs {span(f1['stringtie'], 1)}, precision "
+                             f"{span(pr['weft'], 0)}% vs {span(pr['stringtie'], 0)}% ({len(sets)} sets).",
+            fontsize=SMALL, color=MUTED)
+
 
 # ---------------------------------------------------------------- panel c
 def draw_c(fig, pe, lr):
     tools = (("WEFT", "weft"), ("rnaSPAdes 4.3", "rnaspades"), ("RNA-Bloom 2.0", "rnabloom"))
     everything = pe + lr
     assert all(r["weft_f1"] > max(r[f"{t}_f1"] for _, t in tools[1:] if f"{t}_f1" in r) for r in everything)
-    top = 7.28
+    top = 7.46
     heading(fig, 0.3, top, "c", f"Without a reference genome, WEFT has the highest F1 on all {len(everything)} real datasets")
     key(fig, 0.63, top + 0.34, [swatch(n) for n, _ in tools])
     text_at(fig, 13.7, top + 0.39, "Scored against every annotated isoform, as in a, from small read sets.", ha="right",
@@ -281,54 +308,79 @@ def draw_c(fig, pe, lr):
 
 # ---------------------------------------------------------------- panel d
 def draw_d(fig, eff, dna):
-    top, plot_top, plot_h = 11.22, 12.05, 1.48
-    speed = [1 / r["time_ratio"] for r in eff]
-    assert max(r["ram_ratio"] for r in eff) < 0.5 and min(speed) > 1
-    assert set(LABEL_D) == {r["mode"] for r in eff}
-    heading(fig, 0.3, top, "d", f"{min(speed):.0f} to {max(speed):.0f} times faster, in less than half the memory")
+    top, plot_top, plot_h = 11.4, 12.02, 3.5
+    data = {r["mode"]: r for r in eff}
+    assert set(data) == {k for _, m in SECTION_D for k in m} and len(data) == len(eff)
+    heading(fig, 0.3, top, "d", "Runtime and peak memory relative to rivals")
     key(fig, 0.63, top + 0.34, [Patch(facecolor=WEFT, label="WEFT runtime"),
                                 Patch(facecolor=WEFT_LIGHT, label="WEFT peak memory")])
 
-    ax = panel(fig, 3.42, plot_top - 0.2, 3.1, plot_h + 0.38)
-    for i, r in enumerate(eff):
-        for j, (k, c) in enumerate((("time_ratio", WEFT), ("ram_ratio", WEFT_LIGHT))):
-            y = i + (j - 0.5) * 0.4
-            ax.barh(y, r[k], height=0.36, color=c, zorder=3)
-            value(ax, r[k], y, f"{r[k]:.2f}×", False)
-    ax.axvline(1, color=INK, lw=1.3, ls=(0, (4, 3)), zorder=4)
-    ax.annotate("rival = 1×", (1, 0), xycoords=ax.get_xaxis_transform(), xytext=(-6, 0.5), va="center", ha="right",
-                textcoords=("offset points", "axes fraction"), fontsize=SMALL,
-                bbox=dict(facecolor="white", edgecolor="none", pad=2))
-    ax.set(xlim=(0, 1.13), ylim=(len(eff) - 0.47, -0.53), xticks=[0, 0.25, 0.5, 0.75, 1])
-    ax.set_xticklabels(["0", "0.25×", "0.5×", "0.75×", "1×"])
-    ax.set_yticks(range(len(eff)), [LABEL_D[r["mode"]] for r in eff])
+    left, width, limit = 2.92, 3.6, 2.62
+    ax = panel(fig, left, plot_top, width, plot_h)
+    ax.axvspan(1, limit, color=COSTLIER, lw=0, zorder=0)
+    y, ticks, labels = 0.0, [], []
+    for title, members in SECTION_D:
+        ax.add_patch(Rectangle((-0.01, y - 0.42), 1.02, 0.76, transform=ax.get_yaxis_transform(), clip_on=False,
+                               facecolor="white", edgecolor="none", zorder=5))
+        ax.text(0, y, title, transform=ax.get_yaxis_transform(), ha="left", va="center_baseline",
+                fontweight="bold", fontsize=SMALL, color=MUTED, zorder=6)
+        ax.plot([1, 1], [y + 0.36, y + 0.4 + len(members)], color=INK, lw=1.3, ls=(0, (4, 3)), zorder=4)
+        y += 0.86
+        for k, label in members.items():
+            for j, (field, c) in enumerate((("time_ratio", WEFT), ("ram_ratio", WEFT_LIGHT))):
+                v, at = data[k][field], y + (j - 0.5) * 0.4
+                assert v < limit - 0.3
+                ax.barh(at, v, height=0.36, color=c, zorder=3)
+                if 0.65 < v < 1:                 # beside the bar this label would lie on the 1× line
+                    ax.annotate(f"{v:.2f}×", (v, at), xytext=(-5, 0), textcoords="offset points", ha="right",
+                                va="center_baseline", fontsize=SMALL, color="white" if c == WEFT else INK, zorder=6)
+                else:
+                    ax.annotate(f"{v:.2f}×", (v, at), xytext=(5, 0), textcoords="offset points", ha="left",
+                                va="center_baseline", fontsize=SMALL, fontweight="bold" if v > 1 else "normal",
+                                path_effects=HALO_COSTLIER if v > 1 else HALO, zorder=6)
+            ticks.append(y)
+            labels.append(label)
+            y += 1
+        y -= 0.06
+    note = dict(textcoords="offset points", ha="left", va="center_baseline", fontsize=SMALL,
+                path_effects=HALO_COSTLIER, zorder=6)
+    ax.annotate("rival = 1×", (1, ticks[-3]), xytext=(8, 0), **note)
+    ax.annotate("Shaded: WEFT needs", (1, ticks[-2]), xytext=(8, 0), color=MUTED, **note)
+    ax.annotate("more time or memory", (1, ticks[-2]), xytext=(8, -14.5), color=MUTED, **note)
+    ax.set(xlim=(0, limit), ylim=(y - 0.45, -0.36), xticks=[0, 0.5, 1, 1.5, 2, 2.5])
+    ax.set_xticklabels(["0", "0.5×", "1×", "1.5×", "2×", "2.5×"])
+    ax.set_yticks(ticks, labels)
     ax.set_xlabel("Relative to the rival (lower is better)", labelpad=5)
     grid_x(ax)
+    text_at(fig, 0.63, plot_top + plot_h + 0.75, "8 threads. Rows covering several sets show the average ratio.",
+            fontsize=SMALL, color=MUTED)
 
     data = {r["dataset"]: r for r in dna}
     assert set(data) == {k for _, m in DNA for k in m}
     assert all(r["weft"] == 0 for r in dna)
     heading(fig, 7.3, top, "", "Zero false splicing from human genomic DNA")
     key(fig, 7.3, top + 0.34, [swatch("WEFT"), swatch("StringTie 3")])
+    each = 1.26
     for p, ((title, members), limit, ticks) in enumerate(zip(DNA, (15000, 113), ([0, 5000, 10000], [0, 40, 80]))):
-        ax = panel(fig, 8.92 + p * 2.5, plot_top + 0.1, 2.28, plot_h + 0.08)
+        at_top = plot_top + 0.3 + p * (plot_h - each - 0.3)
+        ax = panel(fig, 9.12, at_top, 4.58, each)
         for i, k in enumerate(members):
             for j, (tool, field) in enumerate((("WEFT", "weft"), ("StringTie 3", "stringtie"))):
                 v, y = data[k][field], i + (j - 0.5) * 0.4
                 assert v < limit
                 ax.barh(y, v, height=0.36, color=COLOR[tool], zorder=3)
                 value(ax, v, y, f"{v:,}", tool == "WEFT")
-        ax.set(xlim=(0, limit), ylim=(1.55, -0.55), xticks=ticks)
+        ax.set(xlim=(0, limit), ylim=(1.5, -0.5), xticks=ticks)
         ax.set_xticklabels([f"{t:,}" for t in ticks])
-        ax.set_yticks(range(len(members)), list(members.values()) if p == 0 else [""] * len(members))
-        text_at(fig, 8.92 + p * 2.5, plot_top, title, fontweight="bold", fontsize=SMALL, color=MUTED)
+        ax.set_yticks(range(len(members)), list(members.values()))
+        text_at(fig, 9.12, at_top - 0.09, title, fontweight="bold", fontsize=SMALL, color=MUTED)
         grid_x(ax)
-    text_at(fig, 8.92 + 2.39, plot_top + plot_h + 0.625, "False spliced transcripts (correct answer: 0)", ha="center")
+    ax.set_xlabel("False spliced transcripts (correct answer: 0)", labelpad=5)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--data", type=Path, default=HERE / "figure_data.json")
+    ap.add_argument("--data", type=Path, default=HERE / "weft_benchmarks_data.json")
     ap.add_argument("--outdir", type=Path, default=HERE)
     ap.add_argument("--font-dir", type=Path, default=None)
     args = ap.parse_args()
@@ -337,7 +389,7 @@ def main():
 
     fig = plt.figure(figsize=(W, H))
     draw_a(fig, data["panel_a_ref_guided_and_hybrid"])
-    draw_b(fig, data["panel_b_annotation_guided"])
+    draw_b(fig, data["panel_b_annotation_guided"], data["panel_b_full_gencode_wtc11_note"])
     draw_c(fig, data["panel_c_denovo_pe"], data["panel_c_denovo_lr"])
     draw_d(fig, data["panel_d_efficiency_and_dna_nulls"]["efficiency_vs_incumbents"],
            data["panel_d_efficiency_and_dna_nulls"]["genomic_dna_spliced_fps"])

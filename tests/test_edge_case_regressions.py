@@ -1,8 +1,8 @@
-"""Permanent regression tests for preemption audit cures:
-- WEFT-P0-4: bimodal long-read de novo error-rate mixtures (residual unclustered pass)
-- WEFT-P1-1: cross-cell bridge phasing under differential expression & ordered cell IDs (global Kazi-Aoual + HC3 Wald)
-- WEFT-P1-2: depth-monotone NB Fisher MDL branch test & full-span bulk jackpot preservation
-- WEFT-P2-1: C++ ref-guided UMI error-channel MDL test & birthday-collision multiplicity correction
+"""Permanent regression tests for bimodal long-read rescue, cross-cell phasing, and UMI branch calibration:
+- bimodal long-read residual pass: bimodal long-read de novo error-rate mixtures (residual unclustered pass)
+- cross-cell HC3 Wald test: cross-cell bridge phasing under differential expression & ordered cell IDs (global Kazi-Aoual + HC3 Wald)
+- NB-Fisher effective sample size: depth-monotone NB Fisher MDL branch test & full-span bulk jackpot preservation
+- per-island UMI error collapse: C++ ref-guided UMI error-channel MDL test & birthday-collision multiplicity correction
 """
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def _recalled(truths: list[str], asm: list[str]) -> int:
 
 
 def test_lr_bimodal_error_mixture_recovers_noisy_subpopulation_and_stays_invariant():
-    """WEFT-P0-4: 30% Q12-Q13 noisy subpopulation mixed with 70% clean reads is recovered cleanly."""
+    """bimodal long-read residual pass: 30% Q12-Q13 noisy subpopulation mixed with 70% clean reads is recovered cleanly."""
     with tempfile.TemporaryDirectory() as td:
         rng = np.random.default_rng(609)
         clean_seqs = ["".join(rng.choice(list("ACGT"), size=1200)) for _ in range(70)]
@@ -103,7 +103,7 @@ def test_lr_bimodal_error_mixture_recovers_noisy_subpopulation_and_stays_invaria
 
 
 def test_cross_cell_phasing_under_differential_expression_and_ordered_cell_ids():
-    """WEFT-P1-1: C++ BAM --umi and Python cross_cell.py phase cleanly under 5x-10x DE and ordered cells."""
+    """cross-cell HC3 Wald test: C++ BAM --umi and Python cross_cell.py phase cleanly under 5x-10x DE and ordered cells."""
     def slice_read(exons, first, last):
         at, blocks, gone, end = None, [], 0, 0
         for a, b in exons:
@@ -214,7 +214,7 @@ def test_cross_cell_phasing_under_differential_expression_and_ordered_cell_ids()
 
 
 def test_mdl_depth_monotonicity_and_full_length_jackpot_preservation():
-    """WEFT-P1-2: NB Fisher MDL stays monotone up to 1M depth and full-length isoforms keep full weight."""
+    """NB-Fisher effective sample size: NB Fisher MDL stays monotone up to 1M depth and full-length isoforms keep full weight."""
     dag = SegmentDAG(
         n_nodes=4, lengths=np.array([200.0, 200.0, 200.0, 200.0]),
         edges={0: [1, 2], 1: [3], 2: [3], 3: []},
@@ -241,7 +241,7 @@ def test_mdl_depth_monotonicity_and_full_length_jackpot_preservation():
 
 
 def test_ref_guided_umi_mdl_preserves_error_free_umis_and_collapses_sequencing_errors():
-    """WEFT-P2-1: Umis::near() preserves 1,500 error-free 8-bp UMIs while collapsing true 1-bp errors."""
+    """per-island UMI error collapse: Umis::near() preserves 1,500 error-free 8-bp UMIs while collapsing true 1-bp errors."""
     with tempfile.TemporaryDirectory() as td:
         rng = np.random.default_rng(1414)
         g = rng.choice(list("ACGT"), size=30_000)
