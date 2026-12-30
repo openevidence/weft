@@ -79,10 +79,11 @@ Full release notes, archived benchmark tables, and detailed limitations live in 
 
 ```bibtex
 @software{tarashansky2026weft,
-  author = {Tarashansky, Alexander},
-  title  = {WEFT: Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembly},
-  year   = {2026},
-  url    = {https://github.com/openevidence/weft}
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {WEFT: Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembly},
+  year    = {2026},
+  url     = {https://github.com/openevidence/weft},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
