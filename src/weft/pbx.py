@@ -192,9 +192,25 @@ def pbx_to_cell_matrix_tsv(
     assert ds.counts is not None
     X = ds.counts.tocsr()
     n_written = 0
+    import sys as _sys
+    from contextlib import nullcontext
     p_out = os.fspath(out_tsv)
-    opener = gzip.open if p_out.lower().endswith(".gz") else open
-    with opener(p_out, "wt", encoding="utf-8") as out:
+    if p_out != "-":
+        if os.path.isdir(p_out):
+            raise IsADirectoryError(f"Output path is an existing directory: {p_out}")
+        parent = os.path.dirname(os.path.abspath(p_out))
+        if not os.path.exists(parent):
+            raise FileNotFoundError(f"Output directory does not exist: {parent}")
+    cm = (
+        nullcontext(_sys.stdout)
+        if p_out == "-"
+        else (
+            gzip.open(p_out, "wt", encoding="utf-8")
+            if p_out.lower().endswith(".gz")
+            else open(p_out, "w", encoding="utf-8")
+        )
+    )
+    with cm as out:
         out.write("cell_barcode\ttranscript_id\tgene_id\tcount\n")
         indptr, indices, data = X.indptr, X.indices, X.data
         barcodes, g_ids, g_names = ds.barcodes, ds.gene_ids, ds.gene_names

@@ -1,17 +1,22 @@
 """Reference-guided isoform assembler: unified self-calibrated C++20/OpenMP engine.
 
-All BAM, SAM, CRAM, short-read, long-read, hybrid, annotation-guided (-G), and single-cell
-(--umi / --cell-matrix) inputs execute the single unified C++20/OpenMP engine in
-`src/weft/csrc/ref_guided/`, with parallel BGZF decompression, splice/exon/end/ORF calibration,
-7-way Walsh half-split replicability learning, joint EM quantification, and cross-cell bridge phasing.
+All BAM, SAM, CRAM, short-read, long-read, hybrid, annotation-guided (-G GTF/GFF3),
+reference-only quantification (-e / -A / -B), and single-cell (--umi / --cell-matrix) inputs
+execute the single unified C++20/OpenMP engine in `src/weft/csrc/ref_guided/`, with parallel
+BGZF BAM decompression, native multi-threaded htslib CRAM/SAM streaming (zero temporary BAM
+files on disk), splice/exon/end/ORF calibration, 7-way Walsh half-split replicability learning,
+joint EM quantification, and cross-cell bridge phasing.
 """
 from __future__ import annotations
 
 import ctypes
+import glob
+import gzip
 import os
 import re
-import warnings
+import shutil
 import tempfile
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -34,24 +39,78 @@ class AssembledTranscript:
     n_unphased_bridges: int
     cross_cell_phased: bool = False
     found_again: float = 1.0  # probability that another sample shows it; beside an annotation, that it is real
-    reference_id: str = ""  # the annotated transcript with the same introns, if there is one, and its gene
+    reference_id: str = ""    # the annotated transcript with the same introns, if there is one, and its gene
     ref_gene_id: str = ""
-    introns_shown: str = ""  # "3/7": beside an annotation, if the molecules show only 3 of its 7 introns
+    introns_shown: str = ""   # "3/7": beside an annotation, if the molecules show only 3 of its 7 introns
+    fpkm: float = 0.0
+    est_counts: float = 0.0
+    gene_name: str = ""
 
 
-def _is_binary_bam(path: str) -> bool:
+_HTSLIB_PATH_CACHE: Optional[str] = None
+
+
+def _find_htslib_path() -> str:
+    """Locate pysam's bundled libchtslib shared library for zero-spill native C++ CRAM/SAM streaming."""
+    global _HTSLIB_PATH_CACHE
+    if _HTSLIB_PATH_CACHE is not None:
+        return _HTSLIB_PATH_CACHE
+    pdir = os.path.dirname(os.path.abspath(pysam.__file__))
+    candidates = sorted(
+        glob.glob(os.path.join(pdir, "libchtslib*.so"))
+        + glob.glob(os.path.join(pdir, "libchtslib*.dylib"))
+        + glob.glob(os.path.join(pdir, "libchtslib*.pyd"))
+    )
+    _HTSLIB_PATH_CACHE = candidates[0] if candidates else ""
+    return _HTSLIB_PATH_CACHE
+
+
+def _is_cram_file(path: str) -> bool:
     try:
-        with open(path, "rb") as f:
-            return f.read(2) == b"\x1f\x8b"
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"CRAM"
     except OSError:
         return False
+
+
+def _is_plain_gzip_not_bgzf(path: str) -> bool:
+    """Return True iff `path` is gzip-compressed (1f 8b) and NOT BGZF (which htslib faidx can index natively)."""
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(18)
+        if len(hdr) < 2 or hdr[:2] != b"\x1f\x8b":
+            return False
+        # BGZF sets FLG.FEXTRA (bit 2 = 0x04) and carries subfield ID "BC" with SLEN=2
+        if len(hdr) >= 16 and (hdr[3] & 0x04) and hdr[12:14] == b"BC" and hdr[14:16] == b"\x02\x00":
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _preflight_output_path(path: Optional[str], label: str) -> None:
+    """Fail fast before running C++ if an output file path's parent directory is missing, not a directory, or unwritable."""
+    if not path or path == "-":
+        return
+    if os.path.isdir(path):
+        raise IsADirectoryError(f"{label} path is an existing directory: {path}")
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.exists(parent):
+        raise FileNotFoundError(f"Output directory for {label} does not exist: {parent}")
+    if not os.path.isdir(parent):
+        raise NotADirectoryError(f"Output parent for {label} is not a directory: {parent}")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"Output directory for {label} is not writable: {parent}")
 
 
 def _parse_gtf_transcripts(gtf_path: str) -> List[AssembledTranscript]:
     tx_map: Dict[str, AssembledTranscript] = {}
     tx_order: List[str] = []
     attr_re = re.compile(r'(\S+)\s+"([^"]*)"')
-    with open(gtf_path) as f:
+    with open(gtf_path, "rb") as probe:
+        is_gz = probe.read(2) == b"\x1f\x8b"
+    opener = gzip.open if is_gz else open
+    with opener(gtf_path, "rt", encoding="utf-8", errors="replace") as f:
         for line in f:
             if not line or line.startswith("#"):
                 continue
@@ -80,6 +139,9 @@ def _parse_gtf_transcripts(gtf_path: str) -> List[AssembledTranscript]:
                     reference_id=attrs.get("reference_id", ""),
                     ref_gene_id=attrs.get("ref_gene_id", ""),
                     introns_shown=attrs.get("introns_shown", ""),
+                    fpkm=float(attrs.get("FPKM", "0.0")),
+                    est_counts=float(attrs.get("est_counts", "0.0")),
+                    gene_name=attrs.get("gene_name", "") or attrs.get("ref_gene_name", ""),
                 )
                 tx_map[tid] = tx
                 tx_order.append(tid)
@@ -104,13 +166,16 @@ def assemble_reference(
     out_cell_matrix: Optional[str] = None,
     backend: str = "auto",
     threads: int = 0,
+    estimate_only: bool = False,
+    out_gene_abund: Optional[str] = None,
+    out_ballgown_dir: Optional[str] = None,
 ) -> List[AssembledTranscript]:
-    """Assemble full-length transcript isoforms from one or more BAM/SAM/CRAM files.
+    """Assemble or quantify transcript isoforms from one or more BAM/CRAM/SAM files.
 
     Parameters
     ----------
     bam_paths : str or list of str
-        One or more alignment files (short reads, long reads, or mixed hybrid inputs together).
+        One or more alignment files (BAM, CRAM, or SAM; short reads, long reads, or mixed hybrid inputs).
     out_gtf : str
         Output GTF path.
     ref_fasta : str, optional
@@ -124,14 +189,20 @@ def assemble_reference(
     umi_tag, cb_tag : str
         BAM tags for UMI and cell barcode (default `"UB"`, `"CB"`).
     guide_gtf : str, optional
-        Optional annotation (`-G`, GTF, plain or gzipped). It tells which transcripts there may be; which of them are
-        there, and which others, the reads must tell. Those of the annotation carry its names (`reference_id`).
+        Optional annotation (`-G`, GTF or GFF3, plain or gzipped).
     out_cell_matrix : str, optional
         Optional output TSV path for sparse per-cell isoform counts (`CB`, `transcript_id`, `gene_id`, `count`).
     backend : str
         Kept for API compatibility (`"auto"` / `"cpp"` / `"python"` all execute the unified C++20 reference-guided engine).
     threads : int
-        OpenMP thread count (`0` = all available cores).
+        OpenMP / htslib worker thread count (`0` = all available cores).
+    estimate_only : bool
+        If True (`-e`), quantify only the transcripts present in `guide_gtf` (preserving exact `gene_id`
+        and `transcript_id` across samples with zero novel isoform discovery).
+    out_gene_abund : str, optional
+        Optional path for StringTie-compatible per-gene abundance TSV (`-A`: Coverage, FPKM, TPM, est_counts).
+    out_ballgown_dir : str, optional
+        Optional output directory for Ballgown / Bioconductor `tximport(type="stringtie")` tables (`-B`).
     """
     bam_list = [bam_paths] if isinstance(bam_paths, str) else list(bam_paths)
     if not bam_list:
@@ -142,54 +213,45 @@ def assemble_reference(
     if ref_fasta is not None and not os.path.exists(ref_fasta):
         raise FileNotFoundError(f"Reference FASTA not found: {ref_fasta}")
     if guide_gtf is not None and not os.path.exists(guide_gtf):
-        raise FileNotFoundError(f"Guide GTF not found: {guide_gtf}")
+        raise FileNotFoundError(f"Guide annotation file not found: {guide_gtf}")
+    if estimate_only and guide_gtf is None:
+        raise ValueError("-e (--estimate-only) requires -G <annotation.gtf|gff3>.")
 
     s_map = {"auto": 0, "forward": 1, "reverse": 2, "unstranded": 3}
     if stranded not in s_map:
         raise ValueError(f"Invalid stranded={stranded!r}; expected one of {tuple(s_map)}")
     s_code = s_map[stranded]
 
+    # Fail fast before entering C++ if any requested output file's directory is missing or unwritable
+    _preflight_output_path(out_gtf, "output GTF")
+    _preflight_output_path(out_fasta, "--out-fasta")
+    _preflight_output_path(out_gene_abund, "-A gene abundance")
+    _preflight_output_path(out_cell_matrix, "--cell-matrix")
+    if out_ballgown_dir and os.path.exists(out_ballgown_dir) and not os.path.isdir(out_ballgown_dir):
+        raise NotADirectoryError(f"-B Ballgown output path exists and is not a directory: {out_ballgown_dir}")
+
     lib = _load_c_lib()
     if lib is None:
         raise RuntimeError("Compiled WEFT C++20 extension (`_weft_core`) is required for reference-guided assembly.")
 
-    temp_dir_obj = None
+    has_cram = any(_is_cram_file(p) for p in bam_list)
+    tmp_ref_dir: Optional[str] = None
     eff_ref = ref_fasta
-    if ref_fasta is not None and _is_binary_bam(ref_fasta):
-        # Gzipped reference FASTA (.fa.gz): stream-decompress into temp uncompressed FASTA for .fai indexing
-        import gzip
-        import shutil
-        temp_dir_obj = tempfile.TemporaryDirectory()
-        eff_ref = os.path.join(temp_dir_obj.name, "ref.fa")
-        with gzip.open(ref_fasta, "rb") as fin, open(eff_ref, "wb") as fout:
-            shutil.copyfileobj(fin, fout, length=1 << 20)
-
-    eff_bams = list(bam_list)
-    if any(not _is_binary_bam(bp) for bp in bam_list):
-        if temp_dir_obj is None:
-            temp_dir_obj = tempfile.TemporaryDirectory()
-        eff_bams = []
-        for idx_b, bp in enumerate(bam_list):
-            if _is_binary_bam(bp):
-                eff_bams.append(bp)
-            else:
-                tbam = os.path.join(temp_dir_obj.name, f"conv_{idx_b}.bam")
-                mode_in = "rc" if bp.endswith(".cram") else "r"
-                kw = {"reference_filename": ref_fasta} if (mode_in == "rc" and ref_fasta) else {}
-                try:
-                    with pysam.AlignmentFile(bp, mode_in, **kw) as fin, pysam.AlignmentFile(tbam, "wb", header=fin.header) as fout:
-                        for aln in fin:
-                            fout.write(aln)
-                except Exception as exc:
-                    temp_dir_obj.cleanup()
-                    raise OSError(f"Failed to read alignment file {bp}: {exc}") from exc
-                eff_bams.append(tbam)
-
     try:
-        b_enc = [os.fsencode(p) for p in eff_bams]
+        # htslib's CRAM faidx can index uncompressed FASTA and BGZF (.fa.gz from bgzip),
+        # but physically cannot index non-BGZF plain gzip (.fa.gz); transparently unpack ONLY that case!
+        if has_cram and ref_fasta is not None and _is_plain_gzip_not_bgzf(ref_fasta):
+            tmp_ref_dir = tempfile.mkdtemp(prefix="weft_cram_ref_")
+            unpacked = os.path.join(tmp_ref_dir, "ref.fa")
+            with gzip.open(ref_fasta, "rb") as src_f, open(unpacked, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1 << 20)
+            eff_ref = unpacked
+
+        htslib_path = _find_htslib_path()
+        b_enc = [os.fsencode(p) for p in bam_list]
         b_arr = (ctypes.c_char_p * len(b_enc))(*b_enc)
         out_n = ctypes.c_int(0)
-        rc = lib.weft_ref_assemble_c(
+        rc = lib.weft_ref_assemble_v2_c(
             int(len(b_enc)),
             b_arr,
             os.fsencode(out_gtf),
@@ -202,73 +264,15 @@ def assemble_reference(
             cb_tag.encode("utf-8"),
             os.fsencode(guide_gtf) if guide_gtf else b"",
             os.fsencode(out_cell_matrix) if out_cell_matrix else b"",
+            int(1 if estimate_only else 0),
+            os.fsencode(out_gene_abund) if out_gene_abund else b"",
+            os.fsencode(out_ballgown_dir) if out_ballgown_dir else b"",
+            os.fsencode(htslib_path) if htslib_path else b"",
             ctypes.byref(out_n),
         )
-        if rc == -8:
-            # Unsorted BAM or cross-BAM @SQ contig-order mismatch detected in Pass 1:
-            # align each discordant BAM's own @SQ subset to first-seen global SN order, then coordinate-sort and retry.
-            with tempfile.TemporaryDirectory() as sort_td:
-                global_rank: Dict[str, int] = {}
-                if len(eff_bams) > 1:
-                    all_sns = set()
-                    for bp in eff_bams:
-                        with pysam.AlignmentFile(bp, "rb", check_sq=False) as fin:
-                            for sq in fin.header.to_dict().get("SQ", []):
-                                all_sns.add(sq["SN"])
-                    for idx_sn, sn in enumerate(sorted(all_sns)):
-                        global_rank[sn] = idx_sn
-
-                sorted_bams = []
-                sort_threads = str(max(1, threads if threads > 0 else 4))
-                for idx_s, bp in enumerate(eff_bams):
-                    src_for_sort = bp
-                    if len(eff_bams) > 1:
-                        with pysam.AlignmentFile(bp, "rb", check_sq=False) as fin:
-                            hdr_dict = fin.header.to_dict()
-                            sq_list = hdr_dict.get("SQ", [])
-                            ranks = [global_rank[sq["SN"]] for sq in sq_list]
-                            if len(ranks) > 1 and any(ranks[i] > ranks[i + 1] for i in range(len(ranks) - 1)):
-                                order = sorted(range(len(sq_list)), key=lambda i: ranks[i])
-                                old_to_new = {old_i: new_i for new_i, old_i in enumerate(order)}
-                                new_hdr = dict(hdr_dict)
-                                new_hdr["SQ"] = [sq_list[old_i] for old_i in order]
-                                if "HD" in new_hdr:
-                                    new_hdr["HD"] = {**new_hdr["HD"], "SO": "unsorted"}
-                                reordered = os.path.join(sort_td, f"reordered_{idx_s}.bam")
-                                with pysam.AlignmentFile(reordered, "wb", header=new_hdr) as fout:
-                                    for aln in fin.fetch(until_eof=True):
-                                        old_tid = aln.reference_id
-                                        old_mtid = aln.next_reference_id
-                                        if old_tid >= 0:
-                                            aln.reference_id = old_to_new[old_tid]
-                                        if old_mtid >= 0:
-                                            aln.next_reference_id = old_to_new[old_mtid]
-                                        fout.write(aln)
-                                src_for_sort = reordered
-                    sb = os.path.join(sort_td, f"sorted_{idx_s}.bam")
-                    pysam.sort("-@", sort_threads, "-o", sb, src_for_sort)
-                    sorted_bams.append(sb)
-                b_enc2 = [os.fsencode(p) for p in sorted_bams]
-                b_arr2 = (ctypes.c_char_p * len(b_enc2))(*b_enc2)
-                out_n2 = ctypes.c_int(0)
-                rc = lib.weft_ref_assemble_c(
-                    int(len(b_enc2)),
-                    b_arr2,
-                    os.fsencode(out_gtf),
-                    os.fsencode(eff_ref) if eff_ref else b"",
-                    os.fsencode(out_fasta) if out_fasta else b"",
-                    int(s_code),
-                    int(threads),
-                    int(1 if use_umi else 0),
-                    umi_tag.encode("utf-8"),
-                    cb_tag.encode("utf-8"),
-                    os.fsencode(guide_gtf) if guide_gtf else b"",
-                    os.fsencode(out_cell_matrix) if out_cell_matrix else b"",
-                    ctypes.byref(out_n2),
-                )
     finally:
-        if temp_dir_obj is not None:
-            temp_dir_obj.cleanup()
+        if tmp_ref_dir is not None:
+            shutil.rmtree(tmp_ref_dir, ignore_errors=True)
 
     detail = ""
     if rc != 0 and hasattr(lib, "weft_ref_last_error"):
@@ -276,14 +280,21 @@ def assemble_reference(
         if raw_err:
             detail = raw_err.decode("utf-8", errors="replace")
 
+    if rc == -7:
+        raise ValueError(detail or "Spliced alignments lack strand information (pass --ref, -G, or --stranded forward|reverse).")
     if rc == -2:
-        raise FileNotFoundError(detail or "Could not open input BAM, reference FASTA, or guide GTF.")
+        raise FileNotFoundError(detail or "Could not open input alignment file, reference FASTA, or guide annotation.")
     if rc == -3:
         raise OSError(detail or f"Could not write output file: {out_gtf}")
     if rc in (-4, -5, -6):
-        raise OSError(detail or "Truncated, malformed, or unreadable BAM file.")
+        if has_cram and ref_fasta is None:
+            raise ValueError(
+                "CRAM input requires --ref <genome.fa> matching the CRAM reference sequences "
+                f"(underlying error: {detail or 'reference not found'})."
+            )
+        raise OSError(detail or "Truncated, malformed, or unreadable alignment file.")
     if rc != 0:
-        raise RuntimeError(detail or f"weft_ref_assemble_c failed with status {rc}")
+        raise RuntimeError(detail or f"weft_ref_assemble_v2_c failed with status {rc}")
 
     if hasattr(lib, "weft_ref_last_warning"):
         raw_w = lib.weft_ref_last_warning()
@@ -291,4 +302,6 @@ def assemble_reference(
             wmsg = raw_w.decode("utf-8", errors="replace").strip()
             if wmsg:
                 warnings.warn(f"WEFT: {wmsg}", RuntimeWarning, stacklevel=2)
+    if out_gtf == "-":
+        return []
     return _parse_gtf_transcripts(out_gtf)

@@ -69,6 +69,8 @@ def test_ragged_scores_match_dense_recurrence(tmp_path):
     if not compiler:
         pytest.skip("requires a C++20 compiler")
     include = Path(weft.__file__).resolve().parent / "csrc"
+    if not include.is_dir():
+        include = Path(__file__).resolve().parent.parent / "src" / "weft" / "csrc"
     src = tmp_path / "grid.cpp"
     exe = tmp_path / "grid"
     src.write_text(r"""
@@ -137,6 +139,8 @@ def test_clipped_postings_match_direct_enumeration(tmp_path):
     if not compiler:
         pytest.skip("requires a C++20 compiler")
     include = Path(weft.__file__).resolve().parent / "csrc"
+    if not include.is_dir():
+        include = Path(__file__).resolve().parent.parent / "src" / "weft" / "csrc"
     src = tmp_path / "index.cpp"
     exe = tmp_path / "index"
     src.write_text(r"""

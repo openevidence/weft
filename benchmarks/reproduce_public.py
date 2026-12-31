@@ -291,11 +291,11 @@ def run_isoquant_suite(cache: Path, work: Path, weft_bin: str, threads: int) -> 
     ont_fq = d / "chr9.4M.ont.sim.fq.gz"
 
     rows = []
-    # Note: IsoQuant's simple_data BAMs carry full-genome @SQ lengths (124 Mb) while chr9.4M.fa is a 4 Mb slice,
-    # so we run ref-guided without --ref (WEFT enforces exact BAM @SQ == FASTA length).
+    # IsoQuant's simple_data BAMs carry full-genome @SQ lengths (124 Mb) while chr9.4M.fa is a 4 Mb prefix slice;
+    # WEFT v0.17.1+ validates FASTA length against aligned read coordinates so --ref chr9.4M.fa works natively.
     # 1. Short-read Illumina PE
     out = work / "iq_ill_weft.gtf"
-    rows.append(run_benchmark_case("Mouse_chr9_Illumina", "weft", [weft_bin, "assemble", "--bam", str(ill_bam), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
+    rows.append(run_benchmark_case("Mouse_chr9_Illumina", "weft", [weft_bin, "assemble", "--bam", str(ill_bam), "--ref", str(ref_fa), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
     if shutil.which("stringtie"):
         out = work / "iq_ill_st3.gtf"
         rows.append(run_benchmark_case("Mouse_chr9_Illumina", "stringtie", ["stringtie", str(ill_bam), "-p", str(threads), "-o", str(out)], out, truth_gtf, work))
@@ -305,16 +305,16 @@ def run_isoquant_suite(cache: Path, work: Path, weft_bin: str, threads: int) -> 
 
     # 2. Long-read ONT
     out = work / "iq_ont_weft.gtf"
-    rows.append(run_benchmark_case("Mouse_chr9_ONT", "weft", [weft_bin, "assemble", "--bam", str(ont_bam), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
+    rows.append(run_benchmark_case("Mouse_chr9_ONT", "weft", [weft_bin, "assemble", "--bam", str(ont_bam), "--ref", str(ref_fa), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
     if shutil.which("stringtie"):
         out = work / "iq_ont_st3.gtf"
         rows.append(run_benchmark_case("Mouse_chr9_ONT", "stringtie_-L", ["stringtie", "-L", str(ont_bam), "-p", str(threads), "-o", str(out)], out, truth_gtf, work))
 
     # 3. Annotation-guided (-G) on Illumina PE & ONT (using gzipped truth GTF)
     out = work / "iq_ill_G_weft.gtf"
-    rows.append(run_benchmark_case("Mouse_chr9_Illumina_-G", "weft_-G", [weft_bin, "assemble", "--bam", str(ill_bam), "-G", str(d / "chr9.4M.gtf.gz"), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
+    rows.append(run_benchmark_case("Mouse_chr9_Illumina_-G", "weft_-G", [weft_bin, "assemble", "--bam", str(ill_bam), "--ref", str(ref_fa), "-G", str(d / "chr9.4M.gtf.gz"), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
     out = work / "iq_ont_G_weft.gtf"
-    rows.append(run_benchmark_case("Mouse_chr9_ONT_-G", "weft_-G", [weft_bin, "assemble", "--bam", str(ont_bam), "-G", str(d / "chr9.4M.gtf.gz"), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
+    rows.append(run_benchmark_case("Mouse_chr9_ONT_-G", "weft_-G", [weft_bin, "assemble", "--bam", str(ont_bam), "--ref", str(ref_fa), "-G", str(d / "chr9.4M.gtf.gz"), "-o", str(out), "-t", str(threads)], out, truth_gtf, work))
 
     # 5. De novo ONT long-read assembly
     dn_fa = work / "iq_ont_denovo.fa"

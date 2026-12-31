@@ -104,7 +104,7 @@ class Matrix {
   public:
     static void write(const string& path, const Sample& S, const Lines& L, int D, int th) {
         File f(path);
-        fprintf(f, "cell_barcode\ttranscript_id\tgene_id\tcount\n");
+        f.printf("cell_barcode\ttranscript_id\tgene_id\tcount\n");
         struct Job {
             int segment;
             vector<size_t> of;
@@ -124,7 +124,7 @@ class Matrix {
                 Job& x = job[a + k];
                 x.rows = rows(S, S.segment[x.segment], L, x.of, D);
             });
-            for (size_t k = 0; k < n; ++k) fwrite(job[a + k].rows.data(), 1, job[a + k].rows.size(), f), string().swap(job[a + k].rows);
+            for (size_t k = 0; k < n; ++k) f.write_bytes(job[a + k].rows.data(), job[a + k].rows.size()), string().swap(job[a + k].rows);
         }
         f.close();
     }

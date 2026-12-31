@@ -33,7 +33,11 @@ jobs:
           CIBW_ARCHS_LINUX: x86_64
           CIBW_SKIP: "*-musllinux_* pp* *-manylinux_i686"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_TEST_COMMAND: \'python -c "import weft; print(weft.__version__)"\'
+          CIBW_BEFORE_ALL_MACOS: "brew install libomp"
+          CIBW_TEST_REQUIRES: "pytest"
+          CIBW_TEST_COMMAND: >-
+            python -c "import glob, os, weft; so = glob.glob(os.path.join(os.path.dirname(weft.__file__), '_weft_core*.so'))[0]; sz = os.path.getsize(so); print('weft so:', so, round(sz/1e6, 2), 'MB'); assert sz < 15_000_000, f'unstripped .so: {sz}'"
+            && pytest -v {project}/tests/test_p0_workflow_blockers.py {project}/tests/test_redteam_p0_hardening.py
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.os }}

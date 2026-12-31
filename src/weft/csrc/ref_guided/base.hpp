@@ -1,6 +1,7 @@
 // What all parts use
 #pragma once
 #include <zlib.h>
+#include <cstdarg>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -75,7 +76,7 @@ static inline double& began() {
 #define LOG(...) WEFT_RG_LOG(__VA_ARGS__)
 #endif
 
-enum Error { CANNOT_OPEN = -2, CANNOT_WRITE = -3, BROKEN = -4 };
+enum Error { CANNOT_OPEN = -2, CANNOT_WRITE = -3, BROKEN = -4, NO_STRAND = -7 };
 struct Fail : std::runtime_error {
     int code;
     Fail(const string& s, int c) : std::runtime_error(s), code(c) {}

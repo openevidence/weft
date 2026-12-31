@@ -32,8 +32,12 @@ Building from source requires Python 3.10 or newer, a C++20 compiler, and `zlib`
 weft assemble --bam reads.bam --ref genome.fa -o transcripts.gtf
 weft assemble --bam short_pe.bam long_ont.bam --ref genome.fa -o hybrid.gtf
 
-# Reference-guided assembly with an optional gene annotation
-weft assemble --bam reads.bam --ref genome.fa -G annotation.gtf -o transcripts.gtf
+# Reference-guided assembly with an optional GTF or GFF3 gene annotation (auto-gzips .gz outputs; -o - streams stdout)
+weft assemble --bam reads.cram --ref genome.fa -G annotation.gff3 -o transcripts.gtf.gz
+
+# Multi-sample cohort merge and reference-only quantification (-e) with gene abundance (-A) and Ballgown/tximport (-B)
+weft merge sample1.gtf sample2.gtf -G annotation.gtf -o merged.gtf
+weft assemble --bam sample1.bam --ref genome.fa -e -G merged.gtf -A gene_abund.tsv -B ballgown/ -o sample1_quant.gtf
 
 # Single-cell assembly with UMI deduplication and a per-cell isoform matrix
 weft assemble --bam scrna.bam --ref genome.fa --umi --cell-matrix cells.tsv -o scrna.gtf
@@ -61,10 +65,11 @@ result = weft.assemble_denovo("R1.fq.gz", "contigs.fa", r2_paths="R2.fq.gz")
 dataset = weft.read_pbx("sample.pbx")
 ```
 
-To reproduce public validation benchmarks end to end on IsoQuant mouse chr9 and StringTie 3 human chr21 data (or your own BAM files), run:
+To reproduce public validation benchmarks end to end on IsoQuant mouse chr9 and StringTie 3 human chr21 data, or run self-contained workflow and 5-class negative-control checks (< 60 s):
 
 ```bash
 python3 benchmarks/reproduce_public.py
+python3 benchmarks/reproduce.py --quick
 ```
 
 ## How it works
