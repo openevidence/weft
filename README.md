@@ -1,5 +1,7 @@
 # WEFT
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 WEFT (`weft-asm`) is a single transcriptome assembler that works without dataset-specific tuning across short reads, long reads, hybrid libraries, single-cell RNA-seq, and *de novo* assembly. One C++20/OpenMP engine handles reference-guided, annotation-guided, and reference-free assembly, and it also reads Panbiota `.pbx` single-cell files natively.
 
 ![WEFT benchmarks: reference-guided, annotation-guided, de novo, and runtime/memory/DNA specificity](https://raw.githubusercontent.com/openevidence/weft/main/figures/weft_benchmarks.png)
