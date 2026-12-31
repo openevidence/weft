@@ -52,7 +52,16 @@ def assemble_denovo(
         raise ValueError(f"stranded must be one of {list(s_map)}, got {stranded!r}")
     s_code = s_map[stranded]
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_fasta)), exist_ok=True)
+    if out_fasta != "-":
+        if os.path.isdir(out_fasta):
+            raise IsADirectoryError(f"Output FASTA path is an existing directory: {out_fasta}")
+        parent = os.path.dirname(os.path.abspath(out_fasta))
+        if not os.path.exists(parent):
+            raise FileNotFoundError(f"Output directory for FASTA does not exist: {parent}")
+        if not os.path.isdir(parent):
+            raise NotADirectoryError(f"Output parent for FASTA is not a directory: {parent}")
+        if not os.access(parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"Output directory for FASTA is not writable: {parent}")
     r1_enc = [p.encode("utf-8") for p in r1_list]
     r2_enc = [p.encode("utf-8") for p in r2_list]
     r1_arr = (ctypes.c_char_p * len(r1_enc))(*r1_enc)

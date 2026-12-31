@@ -300,16 +300,125 @@ static void choose(vector<Transcript*>& T, vector<Partial>& part, Shown& W, bool
 }
 
 struct Request {
-    vector<string> in;            // BAM files
+    vector<string> in;            // BAM/CRAM/SAM files
     string out, genome;           // GTF; FASTA, or none
-    string sequences, guide;      // of the transcripts, FASTA; an annotation, GTF; or none
+    string sequences, guide;      // of the transcripts, FASTA; an annotation, GTF/GFF3; or none
     string matrix;                // molecules of the transcripts by cell; or none
     string every;                 // GTF: all transcripts that were considered, with their probabilities; or none
+    string gene_abund;            // -A: per-gene abundance TSV; or none
+    string ballgown_dir;          // -B: Ballgown / tximport(type="stringtie") directory; or none
 };
 static string& last_warning_buf();
+
+// Reference-only quantification (-e): build segments covering reads + all guide entries, then run joint EM (Amounts::divide)
+static int assemble_estimate_only(const Request& R, Sample& S, const Cfg& cf) {
+    if (S.guide.entries.empty()) fail("no transcripts loaded from guide annotation: " + R.guide, -1);
+    const int n_chr = (int)S.read.size();
+    vector<vector<array<int, 3>>> island(n_chr);
+    for (int c = 0; c < n_chr; ++c) {
+        each_of(S.read[c].size(), cf.th, [&](size_t k) {
+            Molecules M(S.cells != nullptr);
+            S.read[c][k].open(M);
+            const auto v = islands(M);
+#pragma omp critical(est_island)
+            island[c].insert(island[c].end(), v.begin(), v.end());
+        });
+    }
+    for (const auto& ent : S.guide.entries)
+        island[ent.chrom].push_back({ent.exon[0].first, ent.exon.back().second, 1});
+
+    struct Range {
+        int from, to, segment;
+    };
+    vector<vector<Range>> range(n_chr);
+    vector<int> cname_ord(n_chr);
+    std::iota(cname_ord.begin(), cname_ord.end(), 0);
+    std::sort(cname_ord.begin(), cname_ord.end(), [&](int a, int b) { return S.chrom[a] < S.chrom[b]; });
+    for (int c : cname_ord) {
+        int many = Molecules::SPLIT;
+        for (auto& x : joined(island[c], Molecules::GAP)) {
+            if (2 * many >= Molecules::SPLIT)
+                range[c].push_back({x[0], x[1], (int)S.segment.size()}), S.segment.emplace_back(), many = 0;
+            Segment& g = S.segment.back();
+            if (!g.different) g.chrom = c, g.from = x[0];
+            g.to = x[1], g.different += x[2], many += x[2];
+            range[c].back().to = x[1];
+        }
+    }
+
+    struct Part {
+        int segment, k;
+        Coded code;
+    };
+    vector<Part> part, other;
+    for (int c = 0; c < n_chr; ++c) {
+        each_of(S.read[c].size(), cf.th, [&](size_t k) {
+            Coded& x = S.read[c][k];
+            auto r = std::upper_bound(range[c].begin(), range[c].end(), x.from,
+                                      [](int y, const Range& z) { return y < z.from; }) - 1;
+            auto keep = [&](Coded&& code) {
+                Part p{r->segment, (int)k, std::move(code)};
+#pragma omp critical(est_part)
+                part.push_back(std::move(p));
+            };
+            if (x.last < r->to) return keep(std::move(x));
+            for (; r != range[c].end() && r->from <= x.last; ++r) {
+                Molecules M(S.cells != nullptr);
+                x.open(M, r->from, r->to - 1);
+                if (M.size()) keep(Coded(M));
+            }
+            x = Coded();
+        });
+    }
+    gather(S.other, false, cf.th, [&](int c, int k, const Molecules& M) {
+        const Molecules N = M.once();
+        std::map<int, Molecules> in;
+        for (size_t i = 0; i < N.size(); ++i) {
+            const auto r = std::upper_bound(range[c].begin(), range[c].end(), N[i]->first,
+                                            [](int y, const Range& z) { return y < z.from; });
+            if (r == range[c].begin() || N[i]->first >= r[-1].to) continue;
+            in[r[-1].segment].part(N, i, N[i], N.blocks(i), N.about(i), N.tails(i));
+        }
+        for (auto& x : in) {
+            Part p{x.first, k, Coded(x.second, false)};
+#pragma omp critical(est_other)
+            other.push_back(std::move(p));
+        }
+    });
+    vector<vector<Coded>>().swap(S.read), vector<vector<Coded>>().swap(S.other);
+    for (auto* v : {&part, &other}) {
+        std::sort(v->begin(), v->end(),
+                  [](const Part& a, const Part& b) { return std::tie(a.segment, a.k) < std::tie(b.segment, b.k); });
+        for (auto& p : *v) (v == &part ? S.segment[p.segment].part : S.segment[p.segment].other).push_back(std::move(p.code));
+    }
+
+    // Build one Line per guide entry, assigning distinct integer gene IDs per (chrom, strand, gene_id)
+    vector<Line> v;
+    v.reserve(S.guide.entries.size());
+    std::map<tuple<int, int, string>, int> gene_num;
+    for (size_t idx = 0; idx < S.guide.entries.size(); ++idx) {
+        const auto& ent = S.guide.entries[idx];
+        const auto& rc = range[ent.chrom];
+        auto r = std::upper_bound(rc.begin(), rc.end(), ent.exon[0].first,
+                                  [](int y, const Range& z) { return y < z.from; }) - 1;
+        const auto g = gene_num.emplace(std::make_tuple(ent.chrom, ent.strand, ent.gene_id), (int)gene_num.size());
+        vector<Block> ex = ent.exon;
+        v.emplace_back(ent.chrom, ent.strand, r->segment, g.first->second, std::move(ex), (int)idx);
+    }
+    Amounts::divide(S, Ends(), v, cf);
+    const Lines L(S, std::move(v));
+    write(R.out, R.sequences, S, L);
+    if (!R.gene_abund.empty()) write_gene_abund(R.gene_abund, S, L);
+    if (!R.ballgown_dir.empty()) write_ballgown(R.ballgown_dir, S, L);
+    if (!R.matrix.empty()) Matrix::write(R.matrix, S, L, cf.D, cf.th);
+    LOG("done (-e reference-only quantification: %zu transcripts)", L.v.size());
+    return (int)L.v.size();
+}
+
 static int assemble(const Request& R, const Cfg& cf) {
     if (R.in.empty() || R.out.empty()) fail("no file to read, or none to write", -1);
     if (!R.sequences.empty() && R.genome.empty()) fail("the sequences of the transcripts need the genome", -1);
+    if (cf.estimate_only && R.guide.empty()) fail("-e (--estimate-only) requires -G <annotation.gtf|gff3>", -1);
     began() = now();
     struct Clean {
         const int th;
@@ -321,6 +430,7 @@ static int assemble(const Request& R, const Cfg& cf) {
     if (S.cells) S.cells->sort();
     if (cf.umis) Umis::count(S, cf.th);
     tidy();
+    if (cf.estimate_only) return assemble_estimate_only(R, S, cf);
     Slips().correct(S, cf.th);
     tidy();
     Plain(S, cf.th);
@@ -381,7 +491,22 @@ static int assemble(const Request& R, const Cfg& cf) {
     Amounts::divide(S, W.ends, v, cf);
     if (cf.umis && S.cells->name.size() > 1) Together::phase(S, v, cf.th);
     const Lines L(S, std::move(v));
+    if (S.strandless) {
+        for (const auto& t : L.v) {
+            if (t.exons().size() > 1) {
+                const string why = S.guide.empty()
+                    ? "spliced alignments lack strand tags (XS/ts) and no reference genome (--ref), guide annotation (-G), or stranded mode (--stranded forward|reverse) was provided; "
+                      "pass --ref <genome.fa> to infer splice-site strand from canonical intron motifs, -G <annotation.gtf|gff3>, "
+                      "--stranded forward|reverse, or re-align with STAR --outSAMstrandField intronMotif"
+                    : "unannotated spliced alignments lack strand tags (XS/ts) and could not be oriented from the supplied -G guide without --ref or --stranded forward|reverse; "
+                      "pass --ref <genome.fa>, --stranded forward|reverse, -e for reference-only quantification, or re-align with STAR --outSAMstrandField intronMotif";
+                fail(why, NO_STRAND);
+            }
+        }
+    }
     write(R.out, R.sequences, S, L);
+    if (!R.gene_abund.empty()) write_gene_abund(R.gene_abund, S, L);
+    if (!R.ballgown_dir.empty()) write_ballgown(R.ballgown_dir, S, L);
     if (!R.matrix.empty()) Matrix::write(R.matrix, S, L, cf.D, cf.th);
     LOG("done");
     if (L.v.empty() && S.raw_introns >= 10 && S.kept_introns == 0)
@@ -404,15 +529,17 @@ static inline const char* last_warning() { return last_warning_buf().c_str(); }
 // 0, or what went wrong: see Error; -1 for a request that makes no sense, -5 for anything else
 static int run(const vector<string>& in, const string& out, const string& genome, const string& sequences, int stranded,
                int threads, bool umis, const string& umi_tag, const string& cell_tag, const string& guide,
-               const string& matrix, int* many) {
+               const string& matrix, int* many, bool estimate_only = false, const string& gene_abund = "",
+               const string& ballgown_dir = "", const string& htslib = "") {
     last_error_buf().clear();
     last_warning_buf().clear();
     Cfg cf;
     cf.th = std::max(1, threads), cf.stranded = stranded, cf.umis = umis, cf.cells = umis || !matrix.empty();
+    cf.estimate_only = estimate_only, cf.genome_path = genome, cf.htslib = htslib;
     if (umi_tag.size() == 2) cf.umi_tag = umi_tag;
     if (cell_tag.size() == 2) cf.cell_tag = cell_tag;
     try {
-        const int n = assemble({in, out, genome, sequences, guide, matrix, ""}, cf);
+        const int n = assemble({in, out, genome, sequences, guide, matrix, "", gene_abund, ballgown_dir}, cf);
         if (many) *many = n;
         return 0;
     } catch (const Fail& e) {

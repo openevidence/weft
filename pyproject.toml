@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weft-asm"
-version = "0.17.0"
+version = "0.17.1"
 description = "Unified de novo and reference-guided isoform transcriptome assembler with native UMI consensus-union and PARALLAX protein annotation"
 readme = "README.md"
 license = "MIT"
@@ -51,8 +51,11 @@ Homepage = "https://github.com/openevidence/weft"
 Repository = "https://github.com/openevidence/weft"
 Issues = "https://github.com/openevidence/weft/issues"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-weft = ["csrc/*.cpp", "csrc/*.hpp", "csrc/ref_guided/*.hpp"]
+[tool.setuptools.exclude-package-data]
+weft = ["csrc/*", "csrc/**/*"]

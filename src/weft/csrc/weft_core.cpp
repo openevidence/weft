@@ -2344,6 +2344,65 @@ static inline uint64_t canonical_kmer(uint64_t km, int k) {
     return (km < rc) ? km : rc;
 }
 
+class GzTextWriter {
+    FILE* fp = nullptr;
+    gzFile gz = nullptr;
+    bool is_stdout = false;
+    bool bad = false;
+public:
+    bool open(const std::string& path) {
+        close();
+        bad = false;
+        is_stdout = (path == "-");
+        const bool is_gz = !is_stdout && path.size() >= 3 && path.compare(path.size() - 3, 3, ".gz") == 0;
+        if (is_stdout) { fp = stdout; return true; }
+        if (is_gz) {
+            gz = gzopen(path.c_str(), "wb");
+            if (!gz) { bad = true; return false; }
+            gzbuffer(gz, 1 << 18);
+            return true;
+        }
+        fp = std::fopen(path.c_str(), "w");
+        if (!fp) { bad = true; return false; }
+        return true;
+    }
+    bool write_str(const std::string& s) {
+        if (bad) return false;
+        if (s.empty()) return true;
+        if (gz) {
+            const char* p = s.data();
+            size_t left = s.size();
+            while (left > 0) {
+                unsigned n = static_cast<unsigned>(std::min<size_t>(left, 1u << 28));
+                if (gzwrite(gz, p, n) != static_cast<int>(n)) { bad = true; return false; }
+                p += n; left -= n;
+            }
+            return true;
+        }
+        if (std::fwrite(s.data(), 1, s.size(), fp) != s.size()) { bad = true; return false; }
+        return true;
+    }
+    bool close() {
+        bool ok = !bad;
+        if (gz) {
+            gzFile g = gz; gz = nullptr;
+            if (gzclose(g) != Z_OK) ok = false;
+        } else if (fp) {
+            FILE* h = fp; fp = nullptr;
+            if (is_stdout) {
+                if (std::fflush(h) != 0 || std::ferror(h) != 0) ok = false;
+            } else {
+                if (std::ferror(h) != 0) ok = false;
+                if (std::fclose(h) != 0) ok = false;
+            }
+        }
+        is_stdout = false;
+        bad = !ok;
+        return ok;
+    }
+    ~GzTextWriter() { close(); }
+};
+
 class StreamingSeqReader {
 public:
     gzFile fp = nullptr;
@@ -2352,29 +2411,67 @@ public:
     bool is_fasta = false;
     std::string pending_hdr;
     bool eof_flag = false;
+    bool io_error = false;
+    bool saw_gz_magic = false;
 
     bool open(const std::string& path) {
         close();
+        is_fastq = is_fasta = eof_flag = io_error = saw_gz_magic = false;
+        pending_hdr.clear();
+        {
+            FILE* probe = std::fopen(path.c_str(), "rb");
+            if (!probe) return false;
+            unsigned char mg[2] = {0, 0};
+            if (std::fread(mg, 1, 2, probe) == 2 && mg[0] == 0x1f && mg[1] == 0x8b) saw_gz_magic = true;
+            std::fclose(probe);
+        }
         fp = gzopen(path.c_str(), "rb");
         if (!fp) return false;
         gzbuffer(fp, 1 << 20);
         buf.resize(1 << 20);
-        eof_flag = false;
         std::string first;
-        if (!readline(first)) { eof_flag = true; return true; }
-        if (!first.empty() && first[0] == '@') { is_fastq = true; pending_hdr = std::move(first); }
-        else if (!first.empty() && first[0] == '>') { is_fasta = true; pending_hdr = std::move(first); }
-        else { eof_flag = true; }
+        while (readline(first)) {
+            if (!first.empty()) break;
+        }
+        if (io_error) { eof_flag = true; return true; }
+        if (first.empty()) {
+            int zerr = Z_OK;
+            (void)gzerror(fp, &zerr);
+            if (zerr != Z_OK && zerr != Z_STREAM_END) io_error = true;
+            if (saw_gz_magic && !gzeof(fp)) io_error = true;
+            eof_flag = true;
+            return true;
+        }
+        if (first[0] == '@') { is_fastq = true; pending_hdr = std::move(first); }
+        else if (first[0] == '>') { is_fasta = true; pending_hdr = std::move(first); }
+        else { io_error = true; eof_flag = true; }
         return true;
     }
-    void close() { if (fp) { gzclose(fp); fp = nullptr; } }
+    bool close() {
+        bool ok = !io_error;
+        if (fp) {
+            int zerr = Z_OK;
+            (void)gzerror(fp, &zerr);
+            if (zerr != Z_OK && zerr != Z_STREAM_END) ok = false;
+            int zrc = gzclose(fp);
+            fp = nullptr;
+            if (zrc != Z_OK) ok = false;
+        }
+        if (!ok) io_error = true;
+        return ok;
+    }
     ~StreamingSeqReader() { close(); }
 
     bool readline(std::string& line) {
         line.clear();
         while (true) {
             char* res = gzgets(fp, buf.data(), static_cast<int>(buf.size()));
-            if (!res) return !line.empty();
+            if (!res) {
+                int zerr = Z_OK;
+                (void)gzerror(fp, &zerr);
+                if (zerr != Z_OK && zerr != Z_STREAM_END) io_error = true;
+                return !line.empty();
+            }
             size_t len = std::strlen(res);
             bool eol = (len > 0 && res[len - 1] == '\n');
             while (len > 0 && (res[len - 1] == '\n' || res[len - 1] == '\r')) --len;
@@ -2386,15 +2483,21 @@ public:
     size_t read_chunk(std::vector<std::string>& out, size_t max_n, std::vector<std::string>* out_qual = nullptr) {
         if (out_qual) out_qual->clear();
         out.clear();
-        if (eof_flag || !fp) return 0;
+        if (eof_flag || io_error || !fp) return 0;
         std::string line, seq, plus, qual;
         if (is_fastq) {
             while (out.size() < max_n) {
-                if (pending_hdr.empty() && !readline(pending_hdr)) { eof_flag = true; break; }
+                if (pending_hdr.empty()) {
+                    while (readline(pending_hdr)) {
+                        if (!pending_hdr.empty()) break;
+                    }
+                    if (pending_hdr.empty()) { eof_flag = true; break; }
+                }
+                if (pending_hdr[0] != '@') { io_error = true; eof_flag = true; break; }
                 pending_hdr.clear();
-                if (!readline(seq)) { eof_flag = true; break; }
-                if (!readline(plus)) { eof_flag = true; break; }
-                if (!readline(qual)) { eof_flag = true; break; }
+                if (!readline(seq)) { io_error = true; eof_flag = true; break; }
+                if (!readline(plus) || plus.empty() || plus[0] != '+') { io_error = true; eof_flag = true; break; }
+                if (!readline(qual) || qual.size() != seq.size()) { io_error = true; eof_flag = true; break; }
                 if (qual.size() == seq.size()) {
                     size_t end_q = seq.size();
                     while (end_q > 0 && static_cast<unsigned char>(qual[end_q - 1]) <= static_cast<unsigned char>('#')) --end_q;
@@ -2623,9 +2726,11 @@ static DeNovoStats run_denovo_pipeline(
             StreamingSeqReader sr1, sr2;
             if (!sr1.open(r1_files[fi])) return -2;
             if (is_paired && !sr2.open(r2_files[fi])) return -2;
+            if (sr1.io_error || (is_paired && sr2.io_error)) return -4;
             while (true) {
                 size_t n1 = sr1.read_chunk(c1, kChunkReads);
                 size_t n2 = is_paired ? sr2.read_chunk(c2, kChunkReads) : 0;
+                if (sr1.io_error || (is_paired && sr2.io_error)) return -4;
                 if (is_paired && n1 != n2) return -3;
                 if (n1 == 0) break;
                 if (stranded_mode == 2) {
@@ -2635,6 +2740,7 @@ static DeNovoStats run_denovo_pipeline(
                 }
                 fn_chunk(c1, c2);
             }
+            if (!sr1.close() || (is_paired && !sr2.close())) return -4;
         }
         return 0;
     };
@@ -2782,6 +2888,7 @@ static DeNovoStats run_denovo_pipeline(
         for (auto& file : r1_files) {
             StreamingSeqReader sr;
             if (!sr.open(file)) return -2;
+            if (sr.io_error) return -4;
             auto read_next = [&]() {
                 sr.read_chunk(b, 4096, &qb);
                 if (stranded_mode == 2) {
@@ -2811,6 +2918,7 @@ static DeNovoStats run_denovo_pipeline(
                     }
                 }
             }
+            if (!sr.close()) return -4;
         }
         return 0;
     };
@@ -2819,7 +2927,11 @@ static DeNovoStats run_denovo_pipeline(
         scan_chunk(c2, nullptr, [](){});
     }) : scan_single();
     if (rc0 != 0) { stats.status = rc0; return stats; }
-    if (n_reads_total == 0 || len_hist_tot == 0) return stats;
+    if (n_reads_total == 0 || len_hist_tot == 0) {
+        GzTextWriter empty_out;
+        if (!empty_out.open(out_fasta_path) || !empty_out.close()) { stats.status = -6; return stats; }
+        return stats;
+    }
     std::vector<std::string> seq_res;
     seq_res.reserve(seq_kmv.size());
     while (!seq_kmv.empty()) { seq_res.push_back(seq_kmv.top().second); seq_kmv.pop(); }
@@ -2869,8 +2981,10 @@ static DeNovoStats run_denovo_pipeline(
                 for (size_t fi = 0; fi < r1_files.size(); ++fi) {
                     StreamingSeqReader sr1;
                     if (!sr1.open(r1_files[fi])) { rc_lr = -2; break; }
+                    if (sr1.io_error) { rc_lr = -4; break; }
                     while (true) {
                         size_t n1 = sr1.read_chunk(c1, block, &q1);
+                        if (sr1.io_error) { rc_lr = -4; break; }
                         if (n1 == 0) break;
                         const size_t first = lr_reads.size();
                         lr_reads.resize(first + n1);
@@ -2889,13 +3003,15 @@ static DeNovoStats run_denovo_pipeline(
             int km_u = 12, nl_u = 0;
             int lr_sm = (stranded_mode == 2) ? 1 : stranded_mode;
             auto lr_isos = run_denovo_longread_core(std::move(lr_reads), n_threads, lr_sm, km_u, nl_u);
-            std::ofstream fout(out_fasta_path);
-            if (!fout) { stats.status = -3; return stats; }
+            GzTextWriter fout;
+            if (!fout.open(out_fasta_path)) { stats.status = -6; return stats; }
             for (const auto& x : lr_isos) {
-                fout << ">WEFT_L" << x.locus_id << "_T" << x.iso_idx
-                     << " abundance=" << x.support << " len=" << x.seq.size()
-                     << " mode=longread_denovo\n" << x.seq << "\n";
+                std::string rec = ">WEFT_L" + std::to_string(x.locus_id) + "_T" + std::to_string(x.iso_idx) +
+                                  " abundance=" + std::to_string(x.support) + " len=" + std::to_string(x.seq.size()) +
+                                  " mode=longread_denovo\n" + x.seq + "\n";
+                if (!fout.write_str(rec)) { stats.status = -6; return stats; }
             }
+            if (!fout.close()) { stats.status = -6; return stats; }
             stats.k_used = km_u;
             stats.eps_hat = eps_df;
             stats.n_unitigs = static_cast<int>(lr_isos.size());
@@ -3297,7 +3413,11 @@ static DeNovoStats run_denovo_pipeline(
     int n_u = static_cast<int>(unitig_seqs.size());
     stats.n_unitigs = n_u;
     log_stage("Pass 3 unitig compact", static_cast<uint64_t>(n_u));
-    if (n_u == 0) { std::ofstream ofs(out_fasta_path); return stats; }
+    if (n_u == 0) {
+        GzTextWriter ofs;
+        if (!ofs.open(out_fasta_path) || !ofs.close()) { stats.status = -6; return stats; }
+        return stats;
+    }
     // Canonicalize unitig IDs by (start_km, end_km, seq) so DAG topology, cycle-breaking, and output FASTA are
     // 100% invariant to hash-table capacity, shard partitioning, thread count, and input FASTQ read order!
     {
@@ -3951,7 +4071,8 @@ static DeNovoStats run_denovo_pipeline(
             return a.seq < b.seq;
         });
     }
-    std::ofstream ofs(out_fasta_path);
+    GzTextWriter ofs;
+    if (!ofs.open(out_fasta_path)) { stats.status = -6; return stats; }
     std::unordered_set<std::string> seen_canon;
     std::unordered_set<uint64_t> seen_rc_kmers;
     int tx_id = 0;
@@ -3985,13 +4106,19 @@ static DeNovoStats run_denovo_pipeline(
             }
         }
         ++tx_id;
-        ofs << ">WEFT_DN_L" << c.lid << "_T" << c.tidx
-            << " len=" << seq.size()
-            << " abund=" << c.abund
-            << " delta_mdl=" << c.dmdl
-            << " unphased_bridges=" << c.n_unphased
-            << "\n" << (c.strand_vote < 0.0 ? revcomp_str(seq) : seq) << "\n";
+        char hdr[256];
+        int hn = std::snprintf(hdr, sizeof(hdr),
+            ">WEFT_DN_L%d_T%d len=%zu abund=%.4g delta_mdl=%.4g unphased_bridges=%d\n",
+            c.lid, c.tidx, seq.size(), c.abund, c.dmdl, c.n_unphased);
+        const std::string& out_seq = (c.strand_vote < 0.0) ? revcomp_str(seq) : seq;
+        std::string rec;
+        rec.reserve((size_t)std::max(0, hn) + out_seq.size() + 2);
+        if (hn > 0) rec.append(hdr, (size_t)hn);
+        rec.append(out_seq);
+        rec.push_back('\n');
+        if (!ofs.write_str(rec)) { stats.status = -6; return stats; }
     }
+    if (!ofs.close()) { stats.status = -6; return stats; }
     stats.n_transcripts = tx_id;
     log_stage("Pass 6 solve & write", static_cast<uint64_t>(tx_id));
     return stats;
@@ -4186,6 +4313,52 @@ int weft_ref_assemble_c(
         const int eff_threads = weft::denovo_threads(threads);
         return weft::rg::run(bams, std::string(out_gtf), rf, ofa, stranded_mode, eff_threads,
                              use_umi != 0, ut, ct, gg, ocm, out_n_tx);
+    } catch (...) {
+        weft::rg::last_error_buf() = "unexpected C++ exception in reference-guided assembler";
+        return -5;
+    }
+}
+
+int weft_ref_assemble_v2_c(
+    int n_bams,
+    const char** bam_paths,
+    const char* out_gtf,
+    const char* ref_fasta,
+    const char* out_fasta,
+    int stranded_mode,
+    int threads,
+    int use_umi,
+    const char* umi_tag,
+    const char* cb_tag,
+    const char* guide_gtf,
+    const char* out_cell_matrix,
+    int estimate_only,
+    const char* out_gene_abund,
+    const char* out_ballgown_dir,
+    const char* htslib_path,
+    int* out_n_tx
+) {
+    try {
+        if (n_bams <= 0 || !bam_paths || !out_gtf) return -1;
+        std::vector<std::string> bams;
+        bams.reserve(n_bams);
+        for (int i = 0; i < n_bams; ++i) {
+            if (!bam_paths[i]) return -1;
+            bams.emplace_back(bam_paths[i]);
+        }
+        std::string rf = ref_fasta ? std::string(ref_fasta) : std::string();
+        std::string ofa = out_fasta ? std::string(out_fasta) : std::string();
+        std::string ut = (umi_tag && umi_tag[0]) ? std::string(umi_tag) : std::string("UB");
+        std::string ct = (cb_tag && cb_tag[0]) ? std::string(cb_tag) : std::string("CB");
+        std::string gg = guide_gtf ? std::string(guide_gtf) : std::string();
+        std::string ocm = out_cell_matrix ? std::string(out_cell_matrix) : std::string();
+        std::string oga = out_gene_abund ? std::string(out_gene_abund) : std::string();
+        std::string obg = out_ballgown_dir ? std::string(out_ballgown_dir) : std::string();
+        std::string hts = htslib_path ? std::string(htslib_path) : std::string();
+        const int eff_threads = weft::denovo_threads(threads);
+        return weft::rg::run(bams, std::string(out_gtf), rf, ofa, stranded_mode, eff_threads,
+                             use_umi != 0, ut, ct, gg, ocm, out_n_tx,
+                             estimate_only != 0, oga, obg, hts);
     } catch (...) {
         weft::rg::last_error_buf() = "unexpected C++ exception in reference-guided assembler";
         return -5;

@@ -202,7 +202,7 @@ def test_genome_length_mismatch_reports_real_error_detail():
     import pytest
     g = _genome(4000, 91)
     with tempfile.TemporaryDirectory() as td:
-        _, bam = _write(td, g, [(100, [100], "+")], name="ok")
+        _, bam = _write(td, g, [(3200, [100], "+")], name="ok")
         bad_fa = os.path.join(td, "short.fa")
         with open(bad_fa, "w") as f:
             f.write(">chr1\n" + "".join(g[:3000]) + "\n")

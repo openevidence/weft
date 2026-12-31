@@ -129,21 +129,65 @@ static inline PeRunStats run_denovo_pe(const vector<string>& r1_files, const vec
         vector<Out> R = assemble_pe(r1_files, r2_files, cf, &st.n_unitigs, &st.n_loci);
         st.eps_hat = cf.eps_est;
         st.k_used = K;
-        FILE* fo = std::fopen(out_fasta_path.c_str(), "w");
-        if (!fo) { st.status = -2; return st; }
-        size_t idx = 0;
-        for (const auto& x : R) {
-            if (x.gaps > 0) {
-                std::fprintf(fo, ">WEFT_PE_%zu len=%zu depth=%.2f all=%.2f nodes=%d locus=%d seed=%.0f ends=%d%d gaps=%d\n%s\n",
-                             ++idx, x.s.size(), x.own, x.cov, x.nodes, x.comp, x.w, x.el, x.er, x.gaps, x.s.c_str());
-            } else {
-                std::fprintf(fo, ">WEFT_PE_%zu len=%zu depth=%.2f all=%.2f nodes=%d locus=%d seed=%.0f ends=%d%d\n%s\n",
-                             ++idx, x.s.size(), x.own, x.cov, x.nodes, x.comp, x.w, x.el, x.er, x.s.c_str());
-            }
+        const bool is_stdout = (out_fasta_path == "-");
+        const bool is_gz = !is_stdout && out_fasta_path.size() >= 3 &&
+                           out_fasta_path.compare(out_fasta_path.size() - 3, 3, ".gz") == 0;
+        FILE* fo = nullptr;
+        gzFile gz = nullptr;
+        if (is_stdout) {
+            fo = stdout;
+        } else if (is_gz) {
+            gz = gzopen(out_fasta_path.c_str(), "wb");
+            if (!gz) { st.status = -6; return st; }
+            gzbuffer(gz, 1 << 18);
+        } else {
+            fo = std::fopen(out_fasta_path.c_str(), "w");
+            if (!fo) { st.status = -6; return st; }
         }
-        const bool had_err = (std::ferror(fo) != 0);
-        const int close_rc = std::fclose(fo);
-        if (had_err || close_rc != 0) { st.status = -6; return st; }
+        auto write_chunk = [&](const string& chunk) -> bool {
+            if (chunk.empty()) return true;
+            if (gz) {
+                const char* p = chunk.data();
+                size_t left = chunk.size();
+                while (left > 0) {
+                    unsigned n = (unsigned)std::min<size_t>(left, 1u << 28);
+                    if (gzwrite(gz, p, n) != (int)n) return false;
+                    p += n; left -= n;
+                }
+                return true;
+            }
+            return std::fwrite(chunk.data(), 1, chunk.size(), fo) == chunk.size();
+        };
+        bool write_ok = true;
+        size_t idx = 0;
+        char hdr[256];
+        for (const auto& x : R) {
+            int hn = 0;
+            if (x.gaps > 0) {
+                hn = std::snprintf(hdr, sizeof(hdr),
+                    ">WEFT_PE_%zu len=%zu depth=%.2f all=%.2f nodes=%d locus=%d seed=%.0f ends=%d%d gaps=%d\n",
+                    ++idx, x.s.size(), x.own, x.cov, x.nodes, x.comp, x.w, x.el, x.er, x.gaps);
+            } else {
+                hn = std::snprintf(hdr, sizeof(hdr),
+                    ">WEFT_PE_%zu len=%zu depth=%.2f all=%.2f nodes=%d locus=%d seed=%.0f ends=%d%d\n",
+                    ++idx, x.s.size(), x.own, x.cov, x.nodes, x.comp, x.w, x.el, x.er);
+            }
+            string rec;
+            rec.reserve((size_t)std::max(0, hn) + x.s.size() + 2);
+            if (hn > 0) rec.append(hdr, (size_t)hn);
+            rec.append(x.s);
+            rec.push_back('\n');
+            if (!write_chunk(rec)) { write_ok = false; break; }
+        }
+        if (gz) {
+            if (gzclose(gz) != Z_OK || !write_ok) { st.status = -6; return st; }
+        } else if (is_stdout) {
+            if (std::fflush(fo) != 0 || std::ferror(fo) != 0 || !write_ok) { st.status = -6; return st; }
+        } else {
+            const bool had_err = (std::ferror(fo) != 0);
+            const int close_rc = std::fclose(fo);
+            if (had_err || close_rc != 0 || !write_ok) { st.status = -6; return st; }
+        }
         st.n_transcripts = R.size();
         st.status = 0;
     } catch (const OpenError&) {

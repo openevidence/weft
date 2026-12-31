@@ -224,9 +224,9 @@ class Genome {
         LOG("%zu of %zu chromosomes are in the genome", found, chrom.size());
     }
     bool empty() const { return part.empty(); }
-    int size(size_t chrom) const { return part[chrom].size; }
+    int size(size_t chrom) const { return chrom < part.size() ? part[chrom].size : 0; }
     int base(size_t chrom, int x) const {  // 0 to 3, or 4
-        return x < 0 || x >= part[chrom].size ? 4 : piece(chrom, x / PIECE)[x % PIECE];
+        return chrom >= part.size() || x < 0 || x >= part[chrom].size ? 4 : piece(chrom, x / PIECE)[x % PIECE];
     }
     // the bases between two positions in the direction of transcription, 4 where they are not known; are they all
     // known?
@@ -234,6 +234,7 @@ class Genome {
         const int a = strand ? -to : from, b = strand ? -from : to;
         const size_t o = s.size();
         s.resize(o + (b - a), 4);
+        if (chrom >= part.size()) return false;
         const Part& P = part[chrom];
         if (a < 0 || b > P.size) return false;
         copy(P, a, b, &s[o]);
