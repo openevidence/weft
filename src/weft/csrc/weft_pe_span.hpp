@@ -27,20 +27,20 @@ struct SharedSpan {
         if (length<mass.size()) return mass[length];
         return mass.back()-decay*(length-(mass.size()-1));
     }
-    // A particular ordering of k letters is one among the multinomial
-    // number of arrangements of the observed composition. The maximum
-    // order fits in the same two-bit address space as a graph word.
+    // Exact log-multinomial arrangement count for any overlap order k (no u64 overflow for k > 32).
     static double evidence(const string& a,const string& b,int k) {
-        if ((size_t)k>a.size() || (size_t)k>b.size() || a.compare(a.size()-k,(size_t)k,b,0,(size_t)k))
+        if (k<=0 || (size_t)k>a.size() || (size_t)k>b.size() || a.compare(a.size()-k,(size_t)k,b,0,(size_t)k))
             return -std::numeric_limits<double>::infinity();
         array<int,4> n{};
-        u64 orders=1;
         for(int j=0;j<k;++j){
             const auto c=BASE_LUT[(u8)b[j]];
             if(c>=n.size())return -std::numeric_limits<double>::infinity();
-            orders=orders*(j+1)/(++n[c]);
+            ++n[c];
         }
-        return std::log((double)orders);
+        // Group complementary base counts (A+T) and (C+G) for exact bit-for-bit IEEE-754 RC invariance!
+        const double at = std::lgamma((double)(n[0] + 1)) + std::lgamma((double)(n[3] + 1));
+        const double cg = std::lgamma((double)(n[1] + 1)) + std::lgamma((double)(n[2] + 1));
+        return std::lgamma((double)(k + 1)) - (at + cg);
     }
     // The displacement distribution of intact inserts does not decide if
     // two measured bases are identical. Test every possible overlap order.

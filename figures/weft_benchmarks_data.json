@@ -1,5 +1,5 @@
 {
-  "version": "0.17.0",
+  "version": "0.17.2",
   "sources": [
     "LRGASP WTC11, SG-NEx, SEQC2 UHR, and Mouse mESC open RNA-seq benchmarks (16 threads, GENCODE v46 / GRCm39)",
     "LRGASP WTC11 8-thread head-to-head matched benchmarks vs StringTie 3.0.3, Scallop2, and IsoQuant 4.2.0",
@@ -169,13 +169,13 @@
   "panel_c_denovo_pe": [
     {
       "label": "S. pombe PE (1M)",
-      "weft_f1": 47.23,
+      "weft_f1": 46.6,
       "rnaspades_f1": 37.07,
       "rnabloom_f1": 31.41,
-      "weft_splits": 163,
+      "weft_splits": 166,
       "rnaspades_splits": 184,
       "rnabloom_splits": 162,
-      "weft_wall_s": 21.3,
+      "weft_wall_s": 27.3,
       "rnaspades_wall_s": 75.9,
       "rnabloom_wall_s": 97.6,
       "weft_ram_gb": 0.28,
@@ -184,46 +184,46 @@
     },
     {
       "label": "SEQC2 UHR PE (2M)",
-      "weft_f1": 2.37,
+      "weft_f1": 2.34,
       "rnaspades_f1": 1.47,
       "rnabloom_f1": 1.55,
-      "weft_splits": 166,
+      "weft_splits": 147,
       "rnaspades_splits": 118,
       "rnabloom_splits": 87,
-      "weft_wall_s": 65.6,
+      "weft_wall_s": 77.2,
       "rnaspades_wall_s": 204.4,
       "rnabloom_wall_s": 139.3,
-      "weft_ram_gb": 0.68,
+      "weft_ram_gb": 0.7,
       "rnaspades_ram_gb": 4.33,
       "rnabloom_ram_gb": 3.54
     },
     {
       "label": "HepG2 PE (2M)",
-      "weft_f1": 1.83,
+      "weft_f1": 1.78,
       "rnaspades_f1": 1.06,
       "rnabloom_f1": 0.85,
-      "weft_splits": 81,
+      "weft_splits": 83,
       "rnaspades_splits": 22,
       "rnabloom_splits": 22,
-      "weft_wall_s": 60.7,
+      "weft_wall_s": 63.9,
       "rnaspades_wall_s": 336.8,
       "rnabloom_wall_s": 290.8,
-      "weft_ram_gb": 0.63,
+      "weft_ram_gb": 0.82,
       "rnaspades_ram_gb": 4.28,
       "rnabloom_ram_gb": 5.58
     },
     {
       "label": "WTC11 PE (2M)",
-      "weft_f1": 1.02,
+      "weft_f1": 0.97,
       "rnaspades_f1": 0.54,
       "rnabloom_f1": 0.47,
-      "weft_splits": 124,
+      "weft_splits": 130,
       "rnaspades_splits": 79,
       "rnabloom_splits": 63,
-      "weft_wall_s": 100.6,
+      "weft_wall_s": 144.2,
       "rnaspades_wall_s": 373.1,
       "rnabloom_wall_s": 249.8,
-      "weft_ram_gb": 0.88,
+      "weft_ram_gb": 1.22,
       "rnaspades_ram_gb": 4.2,
       "rnabloom_ram_gb": 5.36
     }
@@ -269,18 +269,18 @@
       },
       {
         "mode": "De novo yeast (8t)\nvs rnaSPAdes 4.3",
-        "time_ratio": 0.28,
+        "time_ratio": 0.36,
         "ram_ratio": 0.07
       },
       {
         "mode": "De novo human (3 sets, 8t)\nvs rnaSPAdes 4.3",
-        "time_ratio": 0.25,
-        "ram_ratio": 0.17
+        "time_ratio": 0.31,
+        "ram_ratio": 0.21
       },
       {
         "mode": "De novo human (3 sets, 8t)\nvs RNA-Bloom 2.0",
-        "time_ratio": 0.33,
-        "ram_ratio": 0.15
+        "time_ratio": 0.42,
+        "ram_ratio": 0.19
       }
     ],
     "genomic_dna_spliced_fps": [

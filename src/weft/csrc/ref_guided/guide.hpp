@@ -251,7 +251,8 @@ class Guide {
         std::unordered_map<string, Meta> meta;        // GFF3 ID -> metadata (gene / mRNA / transcript)
         std::unordered_map<string, Meta> gtf_tx_meta; // GTF transcript_id -> transcript-line metadata
         std::unordered_map<string, string> gtf_gname; // GTF gene_id -> gene_name from gene lines
-        std::map<pair<int, string>, RawTx> found;     // by (2*chrom + strand, key_id)
+        std::map<pair<int, string>, RawTx> found;     // exon-backed transcripts by (2*chrom + strand, key_id)
+        std::map<pair<int, string>, RawTx> cds_found; // CDS-only fallback (e.g. prokaryotic RefSeq GFF3 / gffread -T GTF)
 
         string line;
         vector<char> some(1 << 16);
@@ -278,9 +279,10 @@ class Guide {
             line.clear();
             if (v.size() < 9 || (v[6] != "+" && v[6] != "-")) continue;
 
-            // Collect metadata on non-exon lines (GFF3 gene/mRNA/transcript hierarchy, or GTF transcript lines)
-            if (v[2] != "exon") {
-                if (v[2] == "CDS" || v[2] == "five_prime_UTR" || v[2] == "three_prime_UTR" ||
+            // Collect metadata on non-exon/non-CDS lines (GFF3 gene/mRNA/transcript hierarchy, or GTF transcript lines)
+            const bool is_cds = (v[2] == "CDS");
+            if (v[2] != "exon" && !is_cds) {
+                if (v[2] == "five_prime_UTR" || v[2] == "three_prime_UTR" ||
                     v[2] == "start_codon" || v[2] == "stop_codon" || v[2] == "intron") continue;
                 const string gtf_tid = attribute(v[8], "transcript_id");
                 if (!gtf_tid.empty()) {
@@ -335,14 +337,17 @@ class Guide {
             const int from = (int)(raw1 - 1), to = (int)raw2;
             const Block blk = s ? Block(-to, -from) : Block(from, to);
 
+            auto& dst = is_cds ? cds_found : found;
             const string gtf_tid = attribute(v[8], "transcript_id");
-            if (!gtf_tid.empty()) {
-                auto [it, first] = found.insert({{2 * chrom_idx + s, gtf_tid}, RawTx{}});
+            const string gtf_gid = attribute(v[8], "gene_id");
+            const string gtf_key = !gtf_tid.empty() ? gtf_tid : (is_cds ? gtf_gid : string());
+            if (!gtf_key.empty()) {
+                auto [it, first] = dst.insert({{2 * chrom_idx + s, gtf_key}, RawTx{}});
                 it->second.exon.push_back(blk);
                 if (first) {
                     it->second.is_gff3 = false;
-                    it->second.transcript_id = gtf_tid;
-                    it->second.gene_id = attribute(v[8], "gene_id");
+                    it->second.transcript_id = !gtf_tid.empty() ? gtf_tid : gtf_gid;
+                    it->second.gene_id = gtf_gid;
                     it->second.gene_name = attribute(v[8], "gene_name");
                     if (it->second.gene_name.empty()) it->second.gene_name = attribute(v[8], "ref_gene_name");
                     it->second.ref_gene_id = attribute(v[8], "ref_gene_id");
@@ -351,15 +356,26 @@ class Guide {
                 continue;
             }
 
-            // GFF3 exon: Parent=tx1[,tx2,...] (fallback transcript_id=...)
+            // GFF3 exon/CDS: Parent=tx1[,tx2,...] (fallback transcript_id= / ID= / locus_tag= for prokaryotic CDS)
             vector<string> parents = split_comma(gff3_raw(v[8], "Parent"));
             if (parents.empty()) {
                 const string tid_attr = gff3_attr(v[8], "transcript_id");
-                if (!tid_attr.empty()) parents.push_back(tid_attr);
+                if (!tid_attr.empty())
+                    parents.push_back(tid_attr);
+                else if (is_cds) {
+                    const string id_attr = gff3_attr(v[8], "ID");
+                    if (!id_attr.empty()) parents.push_back(id_attr);
+                    else {
+                        const string lt = gff3_attr(v[8], "locus_tag");
+                        if (!lt.empty()) parents.push_back(lt);
+                    }
+                }
             }
             if (parents.empty()) continue;
-            const string ex_gid = gff3_attr(v[8], "gene_id");
-            const string ex_tid = gff3_attr(v[8], "transcript_id");
+            string ex_gid = gff3_attr(v[8], "gene_id");
+            if (ex_gid.empty() && is_cds) ex_gid = gff3_attr(v[8], "locus_tag");
+            string ex_tid = gff3_attr(v[8], "transcript_id");
+            if (ex_tid.empty() && is_cds) ex_tid = gff3_attr(v[8], "ID");
             string ex_sym = gff3_attr(v[8], "gene_name");
             if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene");
             if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene_symbol");
@@ -367,7 +383,7 @@ class Guide {
             const string ex_rtid = gff3_attr(v[8], "reference_id");
 
             for (const string& pid : parents) {
-                auto [it, first] = found.insert({{2 * chrom_idx + s, pid}, RawTx{}});
+                auto [it, first] = dst.insert({{2 * chrom_idx + s, pid}, RawTx{}});
                 it->second.exon.push_back(blk);
                 if (first) {
                     it->second.is_gff3 = true;
@@ -377,6 +393,21 @@ class Guide {
                     it->second.ref_gene_id = ex_rgid;
                     it->second.reference_id = ex_rtid;
                 }
+            }
+        }
+        // Promote CDS-only features (prokaryotic RefSeq GFF3 / gffread -T GTF) when no exon-backed transcript exists for that key
+        // (and when a gene_id-keyed fallback CDS does not belong to a gene that already has exon-backed transcripts)
+        if (!cds_found.empty()) {
+            std::set<std::pair<int, string>> exon_genes;
+            for (const auto& kv : found) {
+                if (!kv.second.gene_id.empty()) exon_genes.insert({kv.first.first, kv.second.gene_id});
+            }
+            for (auto& kv : cds_found) {
+                if (found.count(kv.first) != 0) continue;
+                const bool gene_fallback_dup = !kv.second.is_gff3 && !kv.second.gene_id.empty()
+                    && kv.first.second == kv.second.gene_id
+                    && exon_genes.count({kv.first.first, kv.second.gene_id}) != 0;
+                if (!gene_fallback_dup) found.emplace(kv.first, std::move(kv.second));
             }
         }
 

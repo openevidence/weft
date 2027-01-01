@@ -24,7 +24,7 @@ struct PeRunStats {
 };
 
 static vector<Out> assemble_pe(const vector<string>& r1_in, const vector<string>& r2_in, Cfg& cf,
-                               uint64_t* out_n_unitigs = nullptr, uint64_t* out_n_loci = nullptr) {
+                               uint64_t* out_n_unitigs = nullptr, uint64_t* out_n_loci = nullptr, int* out_k_used = nullptr) {
     cf.t0 = now_sec();
     cf.th = std::max(1, cf.th);
     // In native reverse-stranded (RF) mode, swap file roles so A is always sense forward and rc(B) is sense forward!
@@ -53,6 +53,9 @@ static vector<Out> assemble_pe(const vector<string>& r1_in, const vector<string>
             if (G.n() == 0) return {};
             fragments.map(lib, G, index, cf);
         }
+        const int k_eff = unroll_hubs(G, fragments, cf, (int)std::lround(mean_rlen));
+        if (out_k_used) *out_k_used = k_eff;
+        if (out_n_unitigs) *out_n_unitigs = G.n();
         link_holes(G, fragments, cf);
         {
             overlap::Chains index;
@@ -126,9 +129,10 @@ static inline PeRunStats run_denovo_pe(const vector<string>& r1_files, const vec
     cf.stranded_mode = stranded_mode;
     cf.tmp_dir = tmp_dir;
     try {
-        vector<Out> R = assemble_pe(r1_files, r2_files, cf, &st.n_unitigs, &st.n_loci);
+        int used_k = K;
+        vector<Out> R = assemble_pe(r1_files, r2_files, cf, &st.n_unitigs, &st.n_loci, &used_k);
         st.eps_hat = cf.eps_est;
-        st.k_used = K;
+        st.k_used = used_k;
         const bool is_stdout = (out_fasta_path == "-");
         const bool is_gz = !is_stdout && out_fasta_path.size() >= 3 &&
                            out_fasta_path.compare(out_fasta_path.size() - 3, 3, ".gz") == 0;
@@ -198,6 +202,9 @@ static inline PeRunStats run_denovo_pe(const vector<string>& r1_files, const vec
         st.status = -4;
     } catch (const DiskSpaceError&) {
         st.status = -6;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[WEFT PE internal error] %s\n", e.what());
+        st.status = -5;
     } catch (...) {
         st.status = -5;
     }

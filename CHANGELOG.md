@@ -1,3 +1,13 @@
+# Changelog
+
+## v0.17.2 (2027-01-01)
+- **Read-threaded bipartite hub unrolling & unbounded de novo PE simplification (`WEFT-H2`):**
+  - Untangles shared paralog repeat hubs in the paired-end de Bruijn graph up to the observed merged-fragment span (`k_used` up to `128–168` on real eukaryotic libraries) with flanking-prefix Hamming-distance cross-branch error modeling (`(eps_est / 3)^min(d_diff, 3)` preserving minor splice isoforms at `10,000x` depth), exact K-mer-coordinate RC/mate-swap-invariant hub-interior remapping, discordant `st == 4` hub-split pair filtering, sorted adjacency maintenance, and stranded-aware canonical component ordering.
+  - Replaces fixed `max_pops = 5000` and BFS `2000`-node caps in `Simplifier::rewrite()` with unbounded open-addressing Balanced Bidirectional Dijkstra (strict finalized-node `closed` admissibility), exact upper-tail Poisson sequencing-error survival (`P(Poisson((i + K) * eps_est) >= ed - 1) >= 1e-3`), and coverage-weighted Shannon/Markov branch code length (`-log4(cov(y) / sum_cov)`).
+  - Replaces overflow-prone factorial products in `weft_pe_span.hpp` with exact IEEE-754 RC-symmetric `lgamma` log-multinomial evidence.
+  - **Measured paired de novo PE trade-offs vs `v0.17.1` (8 threads, exact original scoring):** expands unrolled paralog spans (`k_used`: `25 -> 128` on *S. pombe*, `25 -> 92–168` on human 2M PE), increases exact 1-to-1 isoforms (`920 -> 939` on *S. pombe*, `1,373 -> 1,402` on SEQC2 UHR), lifts precision on SEQC2 UHR (`19.59 -> 20.12%`) and HepG2 (`18.91 -> 19.00%`), cuts UHR chimeric splits (`166 -> 147`), and lowers *S. pombe* peak memory (`291 -> 288 MB`), at modest trade-offs in 1-to-1 F1 (*S. pombe* `47.23 -> 46.60`, UHR `2.37 -> 2.34`, HepG2 `1.83 -> 1.78`, WTC11 `1.00 -> 0.97`), runtime (`+5%` to `+43%`), and human peak memory (`+3%` to `+38%`). All reference-guided and long-read de novo assemblies are byte-identical to `v0.17.1`.
+- **Native `CDS`-only `-G` guide fallback:** `guide.hpp` natively synthesizes transcript exons from `CDS` rows when a prokaryotic or minimal GTF/GFF3 annotation lacks `exon` feature rows, curing silent zero-transcript `-G` runs on CDS-only RefSeq annotations (e.g. *E. coli* `NC_000913.3`) while keeping all standard exon-annotated reference-guided assemblies byte-identical to `v0.17.1`.
+
 ## v0.17.1 (2026-12-30)
 
 ### Added & Fixed

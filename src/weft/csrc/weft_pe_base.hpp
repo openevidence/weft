@@ -223,6 +223,7 @@ struct Scratch {
     }
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
+    void swap(Scratch& o) noexcept { std::swap(f, o.f); }
     ~Scratch() { if (f) std::fclose(f); }
     void flush() { if (std::fflush(f)) fail("flush scratch"); }
     void start() {

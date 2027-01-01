@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Draw the WEFT benchmark figure used in the README.
 
-Every number, count and ratio in the figure is read from weft_benchmarks_data.json.
-The statements in the panel titles and notes are checked against the same file before
-drawing, so a statement that no longer matches the data stops the script.
+Every number, count and ratio in the figure is read from weft_benchmarks_data.json. The
+statements in the panel titles and notes are checked against the same file before
+drawing, and the de novo ratios in panel d are recomputed from the times and memory
+behind panel c, so a statement or ratio that no longer matches the data stops the script.
 
     python make_weft_benchmarks.py [--data weft_benchmarks_data.json] [--outdir .] [--font-dir DIR]
 
@@ -307,6 +308,19 @@ def draw_c(fig, pe, lr):
 
 
 # ---------------------------------------------------------------- panel d
+def check_denovo_ratios(eff, pe):
+    """Each de novo ratio is WEFT's total over the rival's total for the datasets it covers."""
+    yeast = [r for r in pe if r["label"].startswith("S. pombe")]
+    human = [r for r in pe if r not in yeast]
+    data = {r["mode"]: r for r in eff}
+    for mode, rows, rival in (("De novo yeast (8t)\nvs rnaSPAdes 4.3", yeast, "rnaspades"),
+                              ("De novo human (3 sets, 8t)\nvs rnaSPAdes 4.3", human, "rnaspades"),
+                              ("De novo human (3 sets, 8t)\nvs RNA-Bloom 2.0", human, "rnabloom")):
+        for field, k in (("time_ratio", "wall_s"), ("ram_ratio", "ram_gb")):
+            ratio = sum(r[f"weft_{k}"] for r in rows) / sum(r[f"{rival}_{k}"] for r in rows)
+            assert round(ratio, 2) == data[mode][field], (mode, field, ratio)
+
+
 def draw_d(fig, eff, dna):
     top, plot_top, plot_h = 11.4, 12.02, 3.5
     data = {r["mode"]: r for r in eff}
@@ -352,7 +366,7 @@ def draw_d(fig, eff, dna):
     ax.set_yticks(ticks, labels)
     ax.set_xlabel("Relative to the rival (lower is better)", labelpad=5)
     grid_x(ax)
-    text_at(fig, 0.63, plot_top + plot_h + 0.75, "8 threads. Rows covering several sets show the average ratio.",
+    text_at(fig, 0.63, plot_top + plot_h + 0.75, "8 threads. WTC11 rows: geometric mean over sets. Human de novo: 3-set totals.",
             fontsize=SMALL, color=MUTED)
 
     data = {r["dataset"]: r for r in dna}
@@ -387,12 +401,14 @@ def main():
     data = json.loads(args.data.read_text())
     style(args.font_dir)
 
+    efficiency = data["panel_d_efficiency_and_dna_nulls"]["efficiency_vs_incumbents"]
+    check_denovo_ratios(efficiency, data["panel_c_denovo_pe"])
+
     fig = plt.figure(figsize=(W, H))
     draw_a(fig, data["panel_a_ref_guided_and_hybrid"])
     draw_b(fig, data["panel_b_annotation_guided"], data["panel_b_full_gencode_wtc11_note"])
     draw_c(fig, data["panel_c_denovo_pe"], data["panel_c_denovo_lr"])
-    draw_d(fig, data["panel_d_efficiency_and_dna_nulls"]["efficiency_vs_incumbents"],
-           data["panel_d_efficiency_and_dna_nulls"]["genomic_dna_spliced_fps"])
+    draw_d(fig, efficiency, data["panel_d_efficiency_and_dna_nulls"]["genomic_dna_spliced_fps"])
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.outdir / "weft_benchmarks.png", dpi=DPI, metadata={"Software": None})

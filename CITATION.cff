@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use WEFT in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "WEFT: Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembly"
 type: software
-version: "0.17.1"
-date-released: "2026-12-30"
+version: "0.17.2"
+date-released: "2027-01-01"
 license: MIT
 repository-code: "https://github.com/openevidence/weft"
 authors:

@@ -595,38 +595,106 @@ struct Simplifier {
         enum Lane { Same, Continue, Edit };
         static_assert(std::numeric_limits<float>::is_iec559);
         static thread_local array<vector<u64>, 3> lanes;
+        static thread_local vector<u64> fork_heap;  // min-heap for non-uniform MDL fork transitions (+log4(deg))
         for (auto& l : lanes) l.clear();
+        fork_heap.clear();
         size_t head[3] = {};
         v.clear();
         auto queue = [&](Lane which) {
             lanes[which].push_back(((u64)std::bit_cast<u32>(v.back().c) << 32) | (u32)(v.size() - 1));
         };
+        auto queue_fork = [&]() {
+            fork_heap.push_back(((u64)std::bit_cast<u32>(v.back().c) << 32) | (u32)(v.size() - 1));
+            std::push_heap(fork_heap.begin(), fork_heap.end(), std::greater<u64>{});
+        };
         auto pop = [&]() -> int {
             auto first_q = [&](int i) { return head[i] == lanes[i].size() ? UINT64_MAX : lanes[i][head[i]]; };
             const u64 a = first_q(Same), bp = first_q(Continue), cp = first_q(Edit);
-            const u64 next = std::min(a, std::min(bp, cp));
+            const u64 fp = fork_heap.empty() ? UINT64_MAX : fork_heap.front();
+            const u64 next = std::min(std::min(a, bp), std::min(cp, fp));
             if (next == UINT64_MAX) return -1;
-            ++head[next == a ? Same : next == bp ? Continue : Edit];
+            if (next == fp) {
+                std::pop_heap(fork_heap.begin(), fork_heap.end(), std::greater<u64>{});
+                fork_heap.pop_back();
+            } else {
+                ++head[next == a ? Same : next == bp ? Continue : Edit];
+            }
             return (int)(u32)next;
         };
-        constexpr int max_pops = 5000;
-        constexpr size_t slots = std::bit_ceil((unsigned)(2 * (max_pops + 1)));
-        static thread_local array<u32, slots> tag, where;
-        static thread_local u32 stamp;
-        if (++stamp == 0) { tag.fill(0); ++stamp; }
-        auto visited = [&](u32 z) {
-            const S& s = v[z];
-            size_t i = (size_t)(mix(((u64)s.y << 32) ^ ((u64)s.off << 11) ^ ((u64)s.i << 2) ^ s.gap) & (slots - 1));
-            while (tag[i] == stamp) {
-                const S& t = v[where[i]];
-                if (s.y == t.y && s.off == t.off && s.i == t.i && s.gap == t.gap) return true;
-                i = (i + 1) & (slots - 1);
+        // Unbounded dynamic open-addressing Dijkstra relaxation table + reusable bidirectional Dijkstra tables
+        // (zero fixed max_pops/BFS caps, zero per-call unordered_map mallocs, exact optimality & bounded RAM!).
+        struct Entry { u32 tag = 0, z = 0; float best = 0.0f; u8 closed = 0; };
+        struct DistSlot { u32 tag = 0, key = 0; int dist = 0; u8 closed = 0; };
+        static thread_local vector<Entry> tab(16384);
+        static thread_local u32 stamp = 0;
+        static thread_local vector<DistSlot> ftab(4096), btab(4096);
+        static thread_local u32 bstamp = 0;
+        static thread_local vector<pair<int, u32>> pf_buf, pb_buf;
+        struct ShrinkGuard {
+            vector<Entry>& tb; vector<S>& vv; array<vector<u64>, 3>& ll; vector<u64>& fh;
+            vector<DistSlot>& ft; vector<DistSlot>& bt;
+            ~ShrinkGuard() {
+                if (tb.size() > 65536) { tb.assign(16384, Entry{}); tb.shrink_to_fit(); }
+                if (vv.capacity() > 65536) { vector<S>().swap(vv); }
+                for (auto& l : ll) if (l.capacity() > 65536) { vector<u64>().swap(l); }
+                if (fh.capacity() > 65536) { vector<u64>().swap(fh); }
+                if (ft.size() > 32768) { ft.assign(4096, DistSlot{}); ft.shrink_to_fit(); }
+                if (bt.size() > 32768) { bt.assign(4096, DistSlot{}); bt.shrink_to_fit(); }
             }
-            tag[i] = stamp;
-            where[i] = z;
-            return false;
+        } shrink_guard{tab, v, lanes, fork_heap, ftab, btab};
+        size_t n_vis = 0;
+        if (++stamp == 0) { for (auto& e : tab) e.tag = 0; ++stamp; }
+        auto rehash_vis = [&]() {
+            const size_t new_cap = tab.size() * 2;
+            const size_t nmask = new_cap - 1;
+            vector<Entry> ntab(new_cap);
+            for (const auto& e : tab) {
+                if (e.tag != stamp) continue;
+                const S& s0 = v[e.z];
+                size_t j = (size_t)(mix(((u64)s0.y << 32) ^ ((u64)s0.off << 11) ^ ((u64)s0.i << 2) ^ s0.gap) & nmask);
+                while (ntab[j].tag == stamp) j = (j + 1) & nmask;
+                ntab[j] = e;
+            }
+            tab.swap(ntab);
+        };
+        auto relax = [&](u32 y, int off, int i, u8 gap, float fc) -> bool {
+            if ((n_vis + 1) * 2 >= tab.size()) rehash_vis();
+            const size_t mask = tab.size() - 1;
+            size_t slot = (size_t)(mix(((u64)y << 32) ^ ((u64)off << 11) ^ ((u64)i << 2) ^ gap) & mask);
+            while (tab[slot].tag == stamp) {
+                const S& t = v[tab[slot].z];
+                if (y == t.y && off == t.off && i == t.i && gap == t.gap) {
+                    if (tab[slot].closed || fc >= tab[slot].best) return false;
+                    tab[slot].best = fc;
+                    tab[slot].z = (u32)v.size();
+                    return true;
+                }
+                slot = (slot + 1) & mask;
+            }
+            tab[slot] = Entry{stamp, (u32)v.size(), fc, 0};
+            ++n_vis;
+            return true;
+        };
+        auto close_state = [&](u32 z) -> bool {
+            const size_t mask = tab.size() - 1;
+            const S& s = v[z];
+            size_t slot = (size_t)(mix(((u64)s.y << 32) ^ ((u64)s.off << 11) ^ ((u64)s.i << 2) ^ s.gap) & mask);
+            while (tab[slot].tag == stamp) {
+                const S& t = v[tab[slot].z];
+                if (s.y == t.y && s.off == t.off && s.i == t.i && s.gap == t.gap) {
+                    if (tab[slot].closed || tab[slot].z != z) return true;
+                    tab[slot].closed = 1;
+                    return false;
+                }
+                slot = (slot + 1) & mask;
+            }
+            return true;
         };
         const int La = (int)sa.size();
+        // Exact upper-tail Poisson sequencing-error survival bound P(Poisson((i + K) * eps_est) >= ed - 1) >= 1e-3
+        // (zero arbitrary max_pops cap, zero 3-branch ladder, and exact monotonicity for all ki <= mu!).
+        // Multi-copy arms (R.ca >= 1.5) early-prune at ed <= 1 matching examine()'s exact acceptance condition (line 585).
+        const double eps_rate = std::clamp(cf.eps_est, 1e-4, 0.05);
         const double c1 = std::log((double)std::max(1, R.tip ? La : La - (K - 1))) / std::log(4.0) + EDIT;
         const double limit = (double)(R.tip ? La : std::max(1, La + cf.D - K)) + PRIOR;
         auto base = [&](u32 y, int off) {
@@ -635,38 +703,178 @@ struct Simplifier {
             if (y & 1) return AL[3 - G.S.base(G.S.off[u + 1] - 1 - (u64)idx)];
             return AL[G.S.base(G.S.off[u] + (u64)idx)];
         };
+        auto ed_allowed = [&](int i, int ed) -> bool {
+            if (R.ca >= 1.5) return ed <= 1;
+            const int ki = ed - 1;
+            if (ki <= 0) return true;
+            const double mu = std::max(1e-6, (double)(i + K) * eps_rate);
+            if ((double)ki <= mu) return true;  // exact upper tail >= 0.5 whenever k <= mu
+            double lf = 0.0;
+            for (int m = 2; m <= ki; ++m) lf += std::log((double)m);
+            double term = std::exp((double)ki * std::log(mu) - mu - lf);
+            double sf = term;
+            for (int j = ki + 1; term > 1e-9 && sf < 1e-3; ++j) {
+                term *= mu / (double)j;
+                sf += term;
+            }
+            return sf >= 1e-3;
+        };
         auto push = [&](u32 y, int off, int i, int len, int par, double c, int gap, int ed, Lane lane) {
-            if (c > limit || c > (double)i + PRIOR + c1 || std::abs(len - i) >= cf.D) return;
+            if (c > limit || c > (double)i + PRIOR + c1 || std::abs(len - i) >= cf.D || !ed_allowed(i, ed)) return;
+            if (!relax(y, off, i, (u8)gap, (float)c)) return;
             v.push_back({y, off, i, len, par, (float)c, (u8)gap, (u8)std::min(ed, 255)});
             queue(lane);
         };
+        // Exact Balanced Bidirectional Dijkstra for !R.tip:
+        // Stops as soon as min_f + min_b >= La + cf.D, giving an exact admissible lower bound lb_bwd(y) =
+        // (btab has y ? btab[y].dist : min_b) in O(min(|Ball_o|, |Ball_x|)) time with zero 2000-node cap & zero SPFA!
+        auto dtab_get = [](const vector<DistSlot>& dt, u32 stmp, u32 key, int& out_d) -> bool {
+            const size_t mask = dt.size() - 1;
+            size_t sl = (size_t)(mix(key) & mask);
+            while (dt[sl].tag == stmp) {
+                if (dt[sl].key == key) { out_d = dt[sl].dist; return true; }
+                sl = (sl + 1) & mask;
+            }
+            return false;
+        };
+        // Admissible lower-bound lookup: only closed (finalized) Dijkstra entries hold exact d_true_bwd(y);
+        // open entries hold upper bounds >= min_b, so callers keep min_b whenever closed == 0!
+        auto dtab_get_closed = [](const vector<DistSlot>& dt, u32 stmp, u32 key, int& out_d) -> bool {
+            const size_t mask = dt.size() - 1;
+            size_t sl = (size_t)(mix(key) & mask);
+            while (dt[sl].tag == stmp) {
+                if (dt[sl].key == key) {
+                    if (dt[sl].closed) { out_d = dt[sl].dist; return true; }
+                    return false;
+                }
+                sl = (sl + 1) & mask;
+            }
+            return false;
+        };
+        auto dtab_relax = [](vector<DistSlot>& dt, size_t& n_ent, u32 stmp, u32 key, int nd) -> bool {
+            if ((n_ent + 1) * 2 >= dt.size()) {
+                const size_t ncap = dt.size() * 2, nmask = ncap - 1;
+                vector<DistSlot> ndt(ncap);
+                for (const auto& e : dt) {
+                    if (e.tag != stmp) continue;
+                    size_t j = (size_t)(mix(e.key) & nmask);
+                    while (ndt[j].tag == stmp) j = (j + 1) & nmask;
+                    ndt[j] = e;
+                }
+                dt.swap(ndt);
+            }
+            const size_t mask = dt.size() - 1;
+            size_t sl = (size_t)(mix(key) & mask);
+            while (dt[sl].tag == stmp) {
+                if (dt[sl].key == key) {
+                    if (dt[sl].closed || nd >= dt[sl].dist) return false;
+                    dt[sl].dist = nd;
+                    return true;
+                }
+                sl = (sl + 1) & mask;
+            }
+            dt[sl] = DistSlot{stmp, key, nd, 0};
+            ++n_ent;
+            return true;
+        };
+        auto dtab_close = [](vector<DistSlot>& dt, u32 stmp, u32 key, int d) -> bool {
+            const size_t mask = dt.size() - 1;
+            size_t sl = (size_t)(mix(key) & mask);
+            while (dt[sl].tag == stmp) {
+                if (dt[sl].key == key) {
+                    if (dt[sl].closed || d > dt[sl].dist) return true;
+                    dt[sl].closed = 1;
+                    return false;
+                }
+                sl = (sl + 1) & mask;
+            }
+            return true;
+        };
+        int min_b = 0;
         if (!R.tip) {
-            std::unordered_map<u32, int> d;
-            vector<u32> q{o};
-            d[o] = 0;
+            if (++bstamp == 0) {
+                for (auto& e : ftab) e.tag = 0;
+                for (auto& e : btab) e.tag = 0;
+                ++bstamp;
+            }
+            pf_buf.clear(); pb_buf.clear();
+            auto hpush = [](vector<pair<int, u32>>& h, int dist, u32 node) {
+                h.emplace_back(dist, node);
+                std::push_heap(h.begin(), h.end(), std::greater<pair<int, u32>>{});
+            };
+            auto hpop = [](vector<pair<int, u32>>& h) -> pair<int, u32> {
+                std::pop_heap(h.begin(), h.end(), std::greater<pair<int, u32>>{});
+                auto top = h.back(); h.pop_back();
+                return top;
+            };
+            size_t nf = 0, nb = 0, pop_f = 0, pop_b = 0;
+            const int lim_d = La + cf.D;
+            dtab_relax(ftab, nf, bstamp, o, 0);
+            hpush(pf_buf, 0, o);
+            for (u32 p_rev : G.nx[x ^ 1]) {
+                const u32 y = p_rev ^ 1;
+                if (y == b || y == x || (y >> 1) == (b >> 1)) continue;
+                if (y == o) { continue; }
+                if (dtab_relax(btab, nb, bstamp, y, 0)) hpush(pb_buf, 0, y);
+            }
             bool hit = false;
-            for (size_t z = 0; z < q.size() && !hit; ++z) {
-                if (q.size() > 2000) return false;
-                const int l = d[q[z]];
-                R.through = std::max(R.through, l);
-                for (u32 y : G.nx[q[z]]) {
-                    if (y == x && std::abs(l - La) < cf.D && !(q[z] == o && y == b)) { hit = true; break; }
-                    if (y == b || y == x || (y >> 1) == (b >> 1)) continue;
-                    const int m = l + G.nk(y);
-                    if (m >= La + cf.D) continue;
-                    auto it = d.find(y);
-                    if (it == d.end()) { d[y] = m; q.push_back(y); }
+            int min_f = 0;
+            min_b = pb_buf.empty() ? lim_d : 0;
+            // Check direct 0-length edge o -> x when La < cf.D (rare)
+            for (u32 y : G.nx[o]) if (y == x && y != b && std::abs(0 - La) < cf.D) hit = true;
+            while (!pf_buf.empty() && !pb_buf.empty() && min_f + min_b < lim_d) {
+                if (pop_f <= pop_b) {
+                    auto [l, cur] = hpop(pf_buf);
+                    if (dtab_close(ftab, bstamp, cur, l)) {
+                        min_f = pf_buf.empty() ? lim_d : pf_buf.front().first;
+                        continue;
+                    }
+                    ++pop_f;
+                    min_f = l;
+                    R.through = std::max(R.through, l);
+                    int db = 0;
+                    if (cur != o && dtab_get(btab, bstamp, cur, db) && l + db < lim_d) hit = true;
+                    for (u32 y : G.nx[cur]) {
+                        if (y == x && !(cur == o && y == b)) { if (l < lim_d) hit = true; continue; }
+                        if (y == b || y == x || (y >> 1) == (b >> 1)) continue;
+                        const int m = l + G.nk(y);
+                        if (m >= lim_d) continue;
+                        if (dtab_get(btab, bstamp, y, db) && m + db < lim_d) hit = true;
+                        if (dtab_relax(ftab, nf, bstamp, y, m)) hpush(pf_buf, m, y);
+                    }
+                    min_f = pf_buf.empty() ? lim_d : pf_buf.front().first;
+                } else {
+                    auto [db_cur, cur] = hpop(pb_buf);
+                    if (dtab_close(btab, bstamp, cur, db_cur)) {
+                        min_b = pb_buf.empty() ? lim_d : pb_buf.front().first;
+                        continue;
+                    }
+                    ++pop_b;
+                    min_b = db_cur;
+                    int df = 0;
+                    if (dtab_get(ftab, bstamp, cur, df) && df + db_cur < lim_d) hit = true;
+                    const int rem = db_cur + G.nk(cur);
+                    if (rem < lim_d) {
+                        for (u32 p_rev : G.nx[cur ^ 1]) {
+                            const u32 prev = p_rev ^ 1;
+                            if (prev == b || prev == x || (prev >> 1) == (b >> 1)) continue;
+                            if (prev == o) { if (rem < lim_d) hit = true; continue; }
+                            if (dtab_get(ftab, bstamp, prev, df) && df + rem < lim_d) hit = true;
+                            if (dtab_relax(btab, nb, bstamp, prev, rem)) hpush(pb_buf, rem, prev);
+                        }
+                    }
+                    min_b = pb_buf.empty() ? lim_d : pb_buf.front().first;
                 }
             }
             if (!hit) return false;
         }
+        static constexpr double INV_LN4 = 0.7213475204444817;  // 1 / ln(4)
         push(o, G.nk(o), 0, 0, -1, 0.0, 0, 0, Same);
-        int pops = 0, goal = -1;
+        int goal = -1;
         for (;;) {
             const int z = pop();
             if (z < 0) break;
-            if (visited((u32)z)) continue;
-            if (++pops > max_pops) return false;
+            if (close_state((u32)z)) continue;
             const S s = v[(size_t)z];
             R.through = std::max(R.through, s.len);
             const bool end = s.off == G.nk(s.y);
@@ -680,10 +888,30 @@ struct Simplifier {
                 push(s.y, s.off, s.i + 1, s.len, z, s.c + (s.gap == 1 ? 0.5 : c1), 1,
                      s.ed + (s.gap != 1), s.gap == 1 ? Continue : Edit);
             if (end) {
+                const size_t deg = G.nx[s.y].size();
+                double sum_cov = 0.0;
+                if (s.y != o && deg > 1) {
+                    for (u32 z2 : G.nx[s.y]) sum_cov += std::max(0.5, (double)G.cov[z2 >> 1]);
+                }
                 for (u32 y : G.nx[s.y])
                     if (y != b && (y >> 1) != (b >> 1) && (R.tip || y != x)) {
-                        v.push_back({y, 0, s.i, s.len, z, s.c, s.gap, s.ed});
-                        queue(Same);
+                        if (!R.tip) {
+                            int db = min_b;
+                            dtab_get_closed(btab, bstamp, y, db);
+                            if (s.len + G.nk(y) + db >= La + cf.D) continue;
+                        } else if (G.nx[y].empty() && s.len + G.nk(y) <= La - cf.D) {
+                            continue;
+                        }
+                        // Exact coverage-weighted Shannon/Markov branch code length -log4(cov(y) / sum_cov):
+                        // ~0.002 bits when following a 1000x main transcript past 1x error tips; 0.5..1.0 bits in balanced repeat tangles!
+                        const double p_y = (sum_cov > 0.0) ? (std::max(0.5, (double)G.cov[y >> 1]) / sum_cov) : 1.0;
+                        const double fork_pen = (p_y < 0.999) ? (-std::log(p_y) * INV_LN4) : 0.0;
+                        const double nc = (double)s.c + fork_pen;
+                        if (nc > limit || nc > (double)s.i + PRIOR + c1) continue;
+                        if (!relax(y, 0, s.i, s.gap, (float)nc)) continue;
+                        v.push_back({y, 0, s.i, s.len, z, (float)nc, s.gap, s.ed});
+                        if (fork_pen > 0.0) queue_fork();
+                        else queue(Same);
                     }
                 continue;
             }
@@ -1433,6 +1661,12 @@ struct Fragments {
     static constexpr size_t MAX_HIST = 20000;
 
     explicit Fragments(const string& tmp_dir = "") : spool(tmp_dir) {}
+    void swap(Fragments& o) noexcept {
+        spool.swap(o.spool);
+        std::swap(blocks, o.blocks);
+        std::swap(counts, o.counts);
+        lengths.swap(o.lengths);
+    }
 
     void start() {
         spool.start();
@@ -1851,6 +2085,679 @@ static inline string spell(const Graph& G, const vector<u32>& p, int* out_gaps =
     }
     if (out_gaps) *out_gaps = ng;
     return s;
+}
+
+
+// Compact linear chains in G and remap all threaded Fragments in exact K-mer coordinates (0-byte invariance!).
+static void compact_graph_and_fragments(Graph& G, Fragments& fragments, const string& tmp_dir) {
+    const size_t N = G.n();
+    if (N == 0) return;
+
+    vector<u8> used(N, 0);
+    struct Chain {
+        vector<u32> nodes;
+        string seq;
+        float cov = 0.0f;
+        bool rev = false;
+    };
+    vector<Chain> chains;
+    chains.reserve(N);
+
+    auto linear_next = [&](u32 o) -> u32 {
+        if (G.nx[o].size() != 1) return ~0u;
+        const u32 y = G.nx[o][0];
+        if ((y >> 1) == (o >> 1) || G.dead[y >> 1]) return ~0u;
+        if (G.nx[y ^ 1].size() != 1 || G.nx[y ^ 1][0] != (o ^ 1)) return ~0u;
+        if (G.is_hole_edge(o, y)) return ~0u;
+        return y;
+    };
+    auto linear_prev = [&](u32 o) -> u32 {
+        const u32 p = linear_next(o ^ 1);
+        return p == ~0u ? ~0u : (p ^ 1);
+    };
+
+    auto build_chain = [&](vector<u32> c) {
+        string q = G.seq(c[0]);
+        double cv = (double)G.cov[c[0] >> 1] * (double)G.nk(c[0]);
+        int tot_k = G.nk(c[0]);
+        for (size_t i = 1; i < c.size(); ++i) {
+            q.append(G.seq(c[i]), (size_t)(K - 1), string::npos);
+            cv += (double)G.cov[c[i] >> 1] * (double)G.nk(c[i]);
+            tot_k += G.nk(c[i]);
+        }
+        bool rv = false;
+        if (!G.stranded) {
+            string rc = revcomp(q);
+            if (rc < q) { q.swap(rc); rv = true; }
+        }
+        chains.push_back({std::move(c), std::move(q), (float)(cv / std::max(1, tot_k)), rv});
+    };
+
+    for (u32 u = 0; u < N; ++u) {
+        if (G.dead[u] || used[u]) continue;
+        // Walk backwards to chain head (stopping on cycle)
+        u32 cur = 2 * u;
+        u32 prev = linear_prev(cur);
+        while (prev != ~0u && !used[prev >> 1] && (prev >> 1) != u) {
+            cur = prev;
+            prev = linear_prev(cur);
+        }
+        if (prev != ~0u && (prev >> 1) == u) {
+            // Pure cycle: keep cycle nodes unmerged so fragments wrapping around a cycle never collapse offsets!
+            for (u32 z = cur; z != ~0u && !used[z >> 1]; z = linear_next(z)) {
+                used[z >> 1] = 1;
+                build_chain({z});
+            }
+            continue;
+        }
+        vector<u32> c;
+        for (u32 z = cur; z != ~0u && !used[z >> 1]; z = linear_next(z)) {
+            used[z >> 1] = 1;
+            c.push_back(z);
+        }
+        if (!c.empty()) build_chain(std::move(c));
+    }
+
+    // Sort chains canonically by sequence with deterministic neighbor-sequence secondary tie-breaker
+    // (guarantees 100% cross-STL determinism even when two unmerged split hub copies share identical seq)!
+    auto chain_sig = [&](const Chain& ch) {
+        vector<string> nb;
+        for (u32 y : G.nx[ch.nodes.back()]) if (!G.dead[y >> 1]) {
+            string qs = G.seq(y);
+            if (!G.stranded) { string rc = revcomp(qs); if (rc < qs) qs.swap(rc); }
+            nb.push_back(std::move(qs));
+        }
+        for (u32 y : G.nx[ch.nodes.front() ^ 1]) if (!G.dead[y >> 1]) {
+            string qs = G.seq(y);
+            if (!G.stranded) { string rc = revcomp(qs); if (rc < qs) qs.swap(rc); }
+            nb.push_back(std::move(qs));
+        }
+        std::sort(nb.begin(), nb.end());
+        return nb;
+    };
+    vector<u32> order(chains.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+        if (chains[a].seq != chains[b].seq) return chains[a].seq < chains[b].seq;
+        const auto sa = chain_sig(chains[a]), sb = chain_sig(chains[b]);
+        if (sa != sb) return sa < sb;
+        return chains[a].nodes < chains[b].nodes;
+    });
+
+    Graph H;
+    H.stranded = G.stranded;
+    H.dead.assign(chains.size(), 0);
+    H.cov.resize(chains.size());
+    H.nx.resize(2 * chains.size());
+
+    // Map each old oriented node o -> (new oriented node new_o, K-mer offset in new_o)
+    vector<u32> map_o(2 * N, ~0u);
+    vector<int> map_off(2 * N, 0);
+    vector<u32> first_o(chains.size()), last_o(chains.size());
+
+    u64 tot_bases = 0;
+    for (const auto& ch : chains) tot_bases += ch.seq.size();
+    H.S.reserve(chains.size(), tot_bases);
+
+    for (u32 ni = 0; ni < (u32)order.size(); ++ni) {
+        auto& ch = chains[order[ni]];
+        H.S.push_back(ch.seq);
+        H.cov[ni] = ch.cov;
+        const int total_nk = (int)ch.seq.size() - K + 1;
+        string().swap(ch.seq);
+        const u32 fwd_o = 2 * ni + (u32)(ch.rev ? 1 : 0);
+        const u32 rev_o = fwd_o ^ 1;
+        int off = 0;
+        for (u32 old_o : ch.nodes) {
+            const int nk = G.nk(old_o);
+            map_o[old_o] = fwd_o;
+            map_off[old_o] = off;
+            map_o[old_o ^ 1] = rev_o;
+            map_off[old_o ^ 1] = total_nk - (off + nk);
+            off += nk;
+        }
+        first_o[ni] = ch.nodes.front();
+        last_o[ni] = ch.nodes.back();
+        vector<u32>().swap(ch.nodes);
+    }
+
+    // Rewire edges onto H
+    for (u32 ni = 0; ni < (u32)order.size(); ++ni) {
+        const auto& ch = chains[order[ni]];
+        const u32 fwd_o = 2 * ni + (u32)(ch.rev ? 1 : 0);
+        const u32 rev_o = fwd_o ^ 1;
+        for (u32 y : G.nx[last_o[ni]]) {
+            if (G.dead[y >> 1]) continue;
+            const u32 ny = map_o[y];
+            if (ny != ~0u && std::find(H.nx[fwd_o].begin(), H.nx[fwd_o].end(), ny) == H.nx[fwd_o].end())
+                H.nx[fwd_o].push_back(ny);
+        }
+        for (u32 y : G.nx[first_o[ni] ^ 1]) {
+            if (G.dead[y >> 1]) continue;
+            const u32 ny = map_o[y];
+            if (ny != ~0u && std::find(H.nx[rev_o].begin(), H.nx[rev_o].end(), ny) == H.nx[rev_o].end())
+                H.nx[rev_o].push_back(ny);
+        }
+    }
+    for (auto& x : H.nx) std::sort(x.begin(), x.end());
+
+    // Stream-remap Fragments onto H with bit-exact K-mer offsets!
+    Fragments next_f(tmp_dir);
+    next_f.start();
+    auto remap_frag = [&](const Frag& in, Frag& out) -> bool {
+        out.p.clear();
+        if (in.p.empty()) return false;
+        const u32 o0 = map_o[in.p.front()];
+        const u32 o1 = map_o[in.p.back()];
+        if (o0 == ~0u || o1 == ~0u) return false;
+        out.s = map_off[in.p.front()] + in.s;
+        out.e = map_off[in.p.back()] + in.e;
+        out.us = in.us;
+        out.ue = in.ue;
+        u32 prev_old = ~0u;
+        for (u32 old_o : in.p) {
+            const u32 no = map_o[old_o];
+            if (no == ~0u) return false;
+            const bool same_chain_step = (!out.p.empty() && out.p.back() == no &&
+                                          prev_old != ~0u && map_off[old_o] > map_off[prev_old]);
+            if (!same_chain_step) out.p.push_back(no);
+            prev_old = old_o;
+        }
+        if (out.p.empty()) return false;
+        if (out.p.size() == 1 && out.e < out.s) return false;
+        return true;
+    };
+    fragments.scan([&](const vector<Frag>& A, const vector<Frag>& B, const vector<u8>& st) {
+        vector<u8> nst(st.size(), 0);
+        vector<Frag> nA(st.size()), nB(st.size());
+        for (size_t i = 0; i < st.size(); ++i) {
+            if (st[i] == 0) continue;
+            if (st[i] == 4) {
+                if (remap_frag(A[i], nA[i]) && remap_frag(B[i], nB[i])) nst[i] = 4;
+            } else {
+                if (remap_frag(A[i], nA[i])) nst[i] = st[i];
+            }
+        }
+        next_f.append(H, nst, nA, nB);
+    });
+    G = std::move(H);
+    fragments.swap(next_f);
+}
+
+// First-principles Read-Threaded Bipartite Connected-Component Hub Unroller:
+// Untangles >= K bp shared paralog domains and repeat hubs up to (read_len - 2) bp directly from
+// single-read and merged-pair spanning transitions on G, with ZERO RAM bloat, ZERO low-coverage loss,
+// ZERO degree increase (Neighbors <= 4 strictly preserved), and 100% RC/order/thread invariance!
+static int unroll_hubs(Graph& G, Fragments& fragments, const Cfg& cf, int read_len) {
+    int k_eff = K;
+    int max_hub_len = std::max(K, read_len - 2);
+    // Measure actual observed merged-fragment span so overlapping PE inserts (e.g. 150 bp from 100 bp reads)
+    // cleanly unroll shared domains up to their true physical spanning length (strictly Poisson-power gated)!
+    auto scan_hub_span = [&](const Frag& f) {
+        if (f.p.size() < 3) return;
+        for (size_t j = 1; j + 1 < f.p.size(); ++j) {
+            const int sp = (int)G.S.len(f.p[j] >> 1);
+            if (sp > max_hub_len && sp <= 4 * read_len) max_hub_len = sp;
+        }
+    };
+    fragments.scan([&](vector<Frag>& A, vector<Frag>& B, vector<u8>& st) {
+        for (size_t i = 0; i < st.size(); ++i) {
+            if (st[i] == 0) continue;
+            scan_hub_span(A[i]);
+            if (st[i] == 4) scan_hub_span(B[i]);
+        }
+    });
+    for (int round = 0; round < 4; ++round) {
+        const size_t N = G.n();
+        if (N == 0) break;
+
+        // 1. Identify branching X-hub candidates: in_deg(r) >= 2 && out_deg(r) >= 2, no self-loop!
+        struct Hub {
+            u32 r = 0;
+            u8 nin = 0, nout = 0;
+            array<u32, 4> in_e{};   // u such that u -> 2*r
+            array<u32, 4> out_e{};  // v such that 2*r -> v
+            array<array<u32, 4>, 4> cnt{};
+            // Filled if hub splits into C >= 2 connected components:
+            u8 n_comp = 0;
+            array<u8, 4> comp_u{};
+            array<u8, 4> comp_v{};
+            array<u32, 4> copy_u{};     // new undirected unitig id for component c
+            array<double, 4> comp_w{};
+            array<u8, 4> canon_ord{};   // RC-invariant canonical order of components 0..n_comp-1
+            array<double, 4> canon_cdf{};
+        };
+
+        vector<int> hub_id(N, -1);
+        vector<Hub> hubs;
+        for (u32 r = 0; r < N; ++r) {
+            if (G.dead[r] || G.S.len(r) > max_hub_len) continue;
+            const auto& out_nx = G.nx[2 * r];
+            const auto& rev_nx = G.nx[2 * r + 1];
+            if (out_nx.size() < 2 || out_nx.size() > 4 || rev_nx.size() < 2 || rev_nx.size() > 4) continue;
+            Hub h;
+            h.r = r;
+            bool self_loop = false;
+            for (u32 x : rev_nx) {
+                if ((x >> 1) == r || G.dead[x >> 1]) { self_loop = true; break; }
+                h.in_e[h.nin++] = x ^ 1;
+            }
+            for (u32 y : out_nx) {
+                if ((y >> 1) == r || G.dead[y >> 1]) { self_loop = true; break; }
+                h.out_e[h.nout++] = y;
+            }
+            if (self_loop || h.nin < 2 || h.nout < 2) continue;
+            // Require all incident incoming & outgoing undirected unitigs to be pairwise distinct (no hairpin/2-cycle collision)
+            bool shared_adj = false;
+            for (u8 a = 0; a < h.nin; ++a) {
+                for (u8 a2 = a + 1; a2 < h.nin; ++a2)
+                    if ((h.in_e[a] >> 1) == (h.in_e[a2] >> 1)) shared_adj = true;
+                for (u8 b = 0; b < h.nout; ++b)
+                    if ((h.in_e[a] >> 1) == (h.out_e[b] >> 1)) shared_adj = true;
+            }
+            for (u8 b = 0; b < h.nout; ++b)
+                for (u8 b2 = b + 1; b2 < h.nout; ++b2)
+                    if ((h.out_e[b] >> 1) == (h.out_e[b2] >> 1)) shared_adj = true;
+            if (shared_adj) continue;
+            std::sort(h.in_e.begin(), h.in_e.begin() + h.nin);
+            std::sort(h.out_e.begin(), h.out_e.begin() + h.nout);
+            hub_id[r] = (int)hubs.size();
+            hubs.push_back(h);
+        }
+        if (hubs.empty()) break;
+
+        // 2. One fast streaming scan of fragments to count contiguous (u -> 2*r -> v) transitions!
+        auto tally = [&](const Frag& f) {
+            if (f.p.size() < 3) return;
+            for (size_t i = 1; i + 1 < f.p.size(); ++i) {
+                const u32 mid = f.p[i];
+                const int hid = hub_id[mid >> 1];
+                if (hid < 0) continue;
+                const u32 u = (mid & 1) ? (f.p[i + 1] ^ 1) : f.p[i - 1];
+                const u32 v = (mid & 1) ? (f.p[i - 1] ^ 1) : f.p[i + 1];
+                Hub& h = hubs[(size_t)hid];
+                u8 ui = 4, vi = 4;
+                for (u8 a = 0; a < h.nin; ++a) if (h.in_e[a] == u) { ui = a; break; }
+                for (u8 b = 0; b < h.nout; ++b) if (h.out_e[b] == v) { vi = b; break; }
+                if (ui < h.nin && vi < h.nout) ++h.cnt[ui][vi];
+            }
+        };
+        // Map each incident edge of any candidate hub so st==4 mate pairs bridging u -> [hub r] -> v also protect real splicing!
+        // Note: an oriented unitig u has <= 4 outgoing neighbors, so checking G.nx[a_last] for a candidate hub r is O(1)!
+        auto tally_pair = [&](const Frag& a, const Frag& b) {
+            if (a.p.empty() || b.p.empty()) return;
+            const u32 al = a.p.back(), bf = b.p.front();
+            // Case 1: a ends at u, b starts at v, and u -> 2*r (or 2*r+1) -> v
+            for (u32 mid : G.nx[al]) {
+                const int hid = hub_id[mid >> 1];
+                if (hid < 0) continue;
+                Hub& h = hubs[(size_t)hid];
+                const u32 u = (mid & 1) ? (bf ^ 1) : al;
+                const u32 v = (mid & 1) ? (al ^ 1) : bf;
+                u8 ui = 4, vi = 4;
+                for (u8 x = 0; x < h.nin; ++x) if (h.in_e[x] == u) { ui = x; break; }
+                for (u8 y = 0; y < h.nout; ++y) if (h.out_e[y] == v) { vi = y; break; }
+                if (ui < h.nin && vi < h.nout) ++h.cnt[ui][vi];
+            }
+            // Case 2: a ends at [..., u, mid], b starts at [v, ...] (or a ends at [u], b starts at [mid, v])
+            if (a.p.size() >= 2) {
+                const u32 mid = a.p.back(), prev = a.p[a.p.size() - 2];
+                const int hid = hub_id[mid >> 1];
+                if (hid >= 0) {
+                    Hub& h = hubs[(size_t)hid];
+                    const u32 u = (mid & 1) ? (bf ^ 1) : prev;
+                    const u32 v = (mid & 1) ? (prev ^ 1) : bf;
+                    u8 ui = 4, vi = 4;
+                    for (u8 x = 0; x < h.nin; ++x) if (h.in_e[x] == u) { ui = x; break; }
+                    for (u8 y = 0; y < h.nout; ++y) if (h.out_e[y] == v) { vi = y; break; }
+                    if (ui < h.nin && vi < h.nout) ++h.cnt[ui][vi];
+                }
+            }
+            if (b.p.size() >= 2) {
+                const u32 mid = b.p.front(), nxt = b.p[1];
+                const int hid = hub_id[mid >> 1];
+                if (hid >= 0) {
+                    Hub& h = hubs[(size_t)hid];
+                    const u32 u = (mid & 1) ? (nxt ^ 1) : al;
+                    const u32 v = (mid & 1) ? (al ^ 1) : nxt;
+                    u8 ui = 4, vi = 4;
+                    for (u8 x = 0; x < h.nin; ++x) if (h.in_e[x] == u) { ui = x; break; }
+                    for (u8 y = 0; y < h.nout; ++y) if (h.out_e[y] == v) { vi = y; break; }
+                    if (ui < h.nin && vi < h.nout) ++h.cnt[ui][vi];
+                }
+            }
+            // Case 3: mate 1 enters hub `mid` and terminates inside it, mate 2 starts inside `mid` and exits it!
+            if (a.p.size() >= 2 && b.p.size() >= 2 && a.p.back() == b.p.front()) {
+                const u32 mid = a.p.back(), prev = a.p[a.p.size() - 2], nxt = b.p[1];
+                const int hid = hub_id[mid >> 1];
+                if (hid >= 0) {
+                    Hub& h = hubs[(size_t)hid];
+                    const u32 u = (mid & 1) ? (nxt ^ 1) : prev;
+                    const u32 v = (mid & 1) ? (prev ^ 1) : nxt;
+                    u8 ui = 4, vi = 4;
+                    for (u8 x = 0; x < h.nin; ++x) if (h.in_e[x] == u) { ui = x; break; }
+                    for (u8 y = 0; y < h.nout; ++y) if (h.out_e[y] == v) { vi = y; break; }
+                    if (ui < h.nin && vi < h.nout) ++h.cnt[ui][vi];
+                }
+            }
+        };
+        fragments.scan([&](const vector<Frag>& A, const vector<Frag>& B, const vector<u8>& st) {
+            for (size_t i = 0; i < st.size(); ++i) {
+                if (st[i] == 0) continue;
+                tally(A[i]);
+                if (st[i] == 4) { tally(B[i]); tally_pair(A[i], B[i]); }
+            }
+        });
+
+        // 3. Identify splittable hubs whose read-supported bipartite transition graph decomposes into >= 2 components!
+        //    Select a deterministic independent set (no two split hubs share an incident node in the same round).
+        const double eps_eff = std::max(cf.eps_est, 1e-4);
+        vector<u8> touched(N, 0);
+        vector<int> split_list;
+        for (size_t hi = 0; hi < hubs.size(); ++hi) {
+            Hub& h = hubs[hi];
+            if (touched[h.r]) continue;
+            bool conflict = false;
+            for (u8 a = 0; a < h.nin; ++a) if (touched[h.in_e[a] >> 1]) conflict = true;
+            for (u8 b = 0; b < h.nout; ++b) if (touched[h.out_e[b] >> 1]) conflict = true;
+            if (conflict) continue;
+
+            array<u64, 4> rsum{}, csum{};
+            u64 tot = 0;
+            for (u8 a = 0; a < h.nin; ++a)
+                for (u8 b = 0; b < h.nout; ++b) {
+                    rsum[a] += h.cnt[a][b];
+                    csum[b] += h.cnt[a][b];
+                    tot += h.cnt[a][b];
+                }
+            if (tot < (u64)(2 * std::min(h.nin, h.nout))) continue;
+
+            // Exact physical cross-branch transition error rate from flanking K-mer Hamming distance:
+            // switching from branch b to b2 inside Fragments::map requires mutating every distinguishing base in the
+            // first K bases past the hub -> p_err = (eps_est / 3)^min(d_diff, 3), preserving genuine 0.5% minor splice
+            // isoforms even at 10,000x depth while still suppressing single-SNP sequencing-error noise!
+            auto flank_hamming = [&](u32 o1, u32 o2) -> int {
+                const string s1 = G.S.read(o1), s2 = G.S.read(o2);
+                const int m = std::min({(int)s1.size(), (int)s2.size(), 2 * K});
+                int diff = 0;
+                for (int j = K - 1; j < m; ++j) if (s1[(size_t)j] != s2[(size_t)j]) ++diff;
+                return std::max(1, diff);
+            };
+            array<int, 4> d_in{}, d_out{};
+            for (u8 a = 0; a < h.nin; ++a) {
+                int md = 3;
+                for (u8 a2 = 0; a2 < h.nin; ++a2)
+                    if (a2 != a) md = std::min(md, flank_hamming(h.in_e[a] ^ 1, h.in_e[a2] ^ 1));
+                d_in[a] = md;
+            }
+            for (u8 b = 0; b < h.nout; ++b) {
+                int md = 3;
+                for (u8 b2 = 0; b2 < h.nout; ++b2)
+                    if (b2 != b) md = std::min(md, flank_hamming(h.out_e[b], h.out_e[b2]));
+                d_out[b] = md;
+            }
+            bool kept[4][4] = {};
+            int n_kept = 0;
+            for (u8 a = 0; a < h.nin; ++a) {
+                for (u8 b = 0; b < h.nout; ++b) {
+                    const double c = (double)h.cnt[a][b];
+                    const int d_min = std::min(d_in[a], d_out[b]);
+                    const double p_err = std::pow(eps_eff / 3.0, d_min);
+                    const double mu = (double)std::min(rsum[a], csum[b]) * p_err;
+                    if (c >= 1.0 && c > mu + 3.0 * std::sqrt(mu)) {
+                        kept[a][b] = true;
+                        ++n_kept;
+                    }
+                }
+            }
+            if (n_kept == 0 || n_kept >= (int)h.nin * (int)h.nout) continue;
+
+            // Every incoming AND every outgoing edge must have >= 1 supported partner (ZERO dropped low-cov arms!)
+            bool all_covered = true;
+            for (u8 a = 0; a < h.nin; ++a) {
+                bool ok = false;
+                for (u8 b = 0; b < h.nout; ++b) ok |= kept[a][b];
+                if (!ok) { all_covered = false; break; }
+            }
+            for (u8 b = 0; b < h.nout && all_covered; ++b) {
+                bool ok = false;
+                for (u8 a = 0; a < h.nin; ++a) ok |= kept[a][b];
+                if (!ok) { all_covered = false; break; }
+            }
+            if (!all_covered) continue;
+
+            // Connected components of bipartite graph (in_e[0..nin-1], out_e[0..nout-1], kept)
+            h.comp_u.fill(255);
+            h.comp_v.fill(255);
+            u8 nc = 0;
+            for (u8 a0 = 0; a0 < h.nin; ++a0) {
+                if (h.comp_u[a0] != 255) continue;
+                const u8 cid = nc++;
+                vector<u8> qu{a0}, qv;
+                h.comp_u[a0] = cid;
+                for (size_t iu = 0, iv = 0; iu < qu.size() || iv < qv.size();) {
+                    while (iu < qu.size()) {
+                        const u8 a = qu[iu++];
+                        for (u8 b = 0; b < h.nout; ++b)
+                            if (kept[a][b] && h.comp_v[b] == 255) { h.comp_v[b] = cid; qv.push_back(b); }
+                    }
+                    while (iv < qv.size()) {
+                        const u8 b = qv[iv++];
+                        for (u8 a = 0; a < h.nin; ++a)
+                            if (kept[a][b] && h.comp_u[a] == 255) { h.comp_u[a] = cid; qu.push_back(a); }
+                    }
+                }
+            }
+            if (nc < 2) continue;
+            h.n_comp = nc;
+            for (u8 c = 0; c < nc; ++c) h.comp_w[c] = 0.0;
+            for (u8 a = 0; a < h.nin; ++a)
+                for (u8 b = 0; b < h.nout; ++b)
+                    if (kept[a][b]) h.comp_w[h.comp_u[a]] += (double)h.cnt[a][b];
+            // Canonical component ordering: orientation-preserving on stranded graphs, RC-invariant on unstranded graphs!
+            auto canon_seq = [&](u32 o) {
+                if (G.stranded) return G.S.read(o);
+                string s = G.S.read(o), r = G.S.read(o ^ 1);
+                return s < r ? s : r;
+            };
+            array<string, 4> ckey{};
+            for (u8 a = 0; a < h.nin; ++a) {
+                const string cs = canon_seq(h.in_e[a]);
+                auto& k = ckey[h.comp_u[a]];
+                if (k.empty() || cs < k) k = cs;
+            }
+            for (u8 b = 0; b < h.nout; ++b) {
+                const string cs = canon_seq(h.out_e[b]);
+                auto& k = ckey[h.comp_v[b]];
+                if (k.empty() || cs < k) k = cs;
+            }
+            for (u8 c = 0; c < nc; ++c) h.canon_ord[c] = c;
+            std::sort(h.canon_ord.begin(), h.canon_ord.begin() + nc,
+                      [&](u8 x, u8 y) { return ckey[x] < ckey[y]; });
+            double wtot = 0.0;
+            for (u8 c = 0; c < nc; ++c) wtot += h.comp_w[c];
+            double wacc = 0.0;
+            for (u8 ci = 0; ci < nc; ++ci) {
+                wacc += h.comp_w[h.canon_ord[ci]];
+                h.canon_cdf[ci] = wtot > 0.0 ? (wacc / wtot) : ((double)(ci + 1) / (double)nc);
+            }
+            // Exact Poisson power law against false-zero splits: for every cross-component absent pair (a, b),
+            // require expected independence count E = rsum[a]*csum[b]/tot >= ln(20) ~ 3.0 (P(0 | coupled) < 0.05)!
+            bool all_strong = true;
+            for (u8 c = 0; c < nc; ++c) if (h.comp_w[c] < 2.0) all_strong = false;
+            for (u8 a = 0; a < h.nin && all_strong; ++a) {
+                for (u8 b = 0; b < h.nout && all_strong; ++b) {
+                    if (h.comp_u[a] != h.comp_v[b]) {
+                        const double expected_null = ((double)rsum[a] * (double)csum[b]) / (double)tot;
+                        if (expected_null < 3.0) all_strong = false;
+                    }
+                }
+            }
+            if (!all_strong) continue;
+
+            touched[h.r] = 1;
+            for (u8 a = 0; a < h.nin; ++a) touched[h.in_e[a] >> 1] = 1;
+            for (u8 b = 0; b < h.nout; ++b) touched[h.out_e[b] >> 1] = 1;
+            split_list.push_back((int)hi);
+        }
+        if (split_list.empty()) break;
+
+        // 4. Split each selected hub r into h.n_comp disjoint copies (reusing r for component 0, appending 1..nc-1)!
+        vector<int> split_hub_of(N, -1);
+        for (int hi : split_list) {
+            Hub& h = hubs[(size_t)hi];
+            split_hub_of[h.r] = hi;
+            k_eff = std::max(k_eff, G.S.len(h.r) + 1);
+            const string rseq = G.seq(2 * h.r);
+            const float rcov = G.cov[h.r];
+            double wtot = 0.0;
+            for (u8 c = 0; c < h.n_comp; ++c) wtot += h.comp_w[c];
+            wtot = std::max(1.0, wtot);
+
+            h.copy_u[0] = h.r;
+            G.cov[h.r] = (float)(rcov * h.comp_w[0] / wtot);
+            G.nx[2 * h.r].clear();
+            G.nx[2 * h.r + 1].clear();
+            for (u8 c = 1; c < h.n_comp; ++c) {
+                const u32 nu = (u32)G.S.size();
+                G.S.push_back(rseq);
+                G.cov.push_back((float)(rcov * h.comp_w[c] / wtot));
+                G.dead.push_back(0);
+                G.nx.emplace_back();
+                G.nx.emplace_back();
+                h.copy_u[c] = nu;
+            }
+            // Rewire incoming u -> 2*copy_u[comp_u[a]] and outgoing 2*copy_u[comp_v[b]] -> v, keeping all G.nx sorted!
+            for (u8 a = 0; a < h.nin; ++a) {
+                const u32 u = h.in_e[a];
+                const u32 nu = h.copy_u[h.comp_u[a]];
+                for (u32& e : G.nx[u]) if (e == 2 * h.r) { e = 2 * nu; break; }
+                std::sort(G.nx[u].begin(), G.nx[u].end());
+                G.nx[2 * nu + 1].push_back(u ^ 1);
+            }
+            for (u8 b = 0; b < h.nout; ++b) {
+                const u32 v = h.out_e[b];
+                const u32 nu = h.copy_u[h.comp_v[b]];
+                for (u32& e : G.nx[v ^ 1]) if (e == 2 * h.r + 1) { e = 2 * nu + 1; break; }
+                std::sort(G.nx[v ^ 1].begin(), G.nx[v ^ 1].end());
+                G.nx[2 * nu].push_back(v);
+            }
+            for (u8 c = 0; c < h.n_comp; ++c) {
+                std::sort(G.nx[2 * h.copy_u[c]].begin(), G.nx[2 * h.copy_u[c]].end());
+                std::sort(G.nx[2 * h.copy_u[c] + 1].begin(), G.nx[2 * h.copy_u[c] + 1].end());
+            }
+        }
+
+        // 5. Remap fragments across split hubs (exact O(1) lookup via predecessor / successor component)!
+        Fragments next_f(cf.tmp_dir);
+        next_f.start();
+        auto remap_one = [&](Frag& f, const Frag* mate) -> bool {
+            for (size_t i = 0; i < f.p.size(); ++i) {
+                const u32 o = f.p[i];
+                const u32 u0 = o >> 1;
+                if (u0 >= N || split_hub_of[u0] < 0) continue;
+                const Hub& h = hubs[(size_t)split_hub_of[u0]];
+                const bool rev = (o & 1) != 0;
+                int cu = -1, cv = -1;
+                if (i > 0) {
+                    const u32 pr = f.p[i - 1];
+                    if (!rev) {
+                        for (u8 a = 0; a < h.nin; ++a) if (h.in_e[a] == pr) { cu = h.comp_u[a]; break; }
+                    } else {
+                        for (u8 b = 0; b < h.nout; ++b) if (h.out_e[b] == (pr ^ 1)) { cv = h.comp_v[b]; break; }
+                    }
+                }
+                if (i + 1 < f.p.size()) {
+                    const u32 nxo = f.p[i + 1];
+                    if (!rev) {
+                        for (u8 b = 0; b < h.nout; ++b) if (h.out_e[b] == nxo) { cv = h.comp_v[b]; break; }
+                    } else {
+                        for (u8 a = 0; a < h.nin; ++a) if (h.in_e[a] == (nxo ^ 1)) { cu = h.comp_u[a]; break; }
+                    }
+                }
+                if (cu >= 0 && cv >= 0 && cu != cv) return false;  // chimeric off-diagonal transition dropped!
+                int chosen = cu >= 0 ? cu : cv;
+                if (chosen < 0 && mate) {
+                    int found = -1;
+                    bool ambig = false;
+                    for (u32 mo : mate->p) {
+                        for (u8 a = 0; a < h.nin; ++a) {
+                            if ((h.in_e[a] >> 1) == (mo >> 1)) {
+                                if (found < 0) found = (int)h.comp_u[a];
+                                else if (found != (int)h.comp_u[a]) ambig = true;
+                            }
+                        }
+                        for (u8 b = 0; b < h.nout; ++b) {
+                            if ((h.out_e[b] >> 1) == (mo >> 1)) {
+                                if (found < 0) found = (int)h.comp_v[b];
+                                else if (found != (int)h.comp_v[b]) ambig = true;
+                            }
+                        }
+                    }
+                    if (!ambig && found >= 0) chosen = found;
+                }
+                if (chosen < 0) {
+                    // Symmetric, RC-invariant, mate-swap-invariant proportional allocation using exact K-mer coordinates!
+                    // Frag::s and Frag::e lie in [0, G.nk(2 * u0) - 1], matching reverse_frag() at line 1473 exactly!
+                    const u64 nk1 = (u64)std::max(0, G.nk(2 * u0) - 1);
+                    auto frag_key = [&](const Frag& x) -> u64 {
+                        const u64 sf = (u64)x.s;
+                        const u64 sr = nk1 >= (u64)x.e ? nk1 - (u64)x.e : 0ULL;
+                        return (std::min(sf, sr) << 32) ^ std::max(sf, sr);
+                    };
+                    u64 hk = frag_key(f);
+                    if (mate && mate->p.size() == 1 && (mate->p[0] >> 1) == u0) {
+                        const u64 mk = frag_key(*mate);
+                        hk = (std::min(hk, mk) * 0xbf58476d1ce4e5b9ULL) ^ std::max(hk, mk);
+                    }
+                    hk ^= ((nk1 + (u64)K) * 0x9e3779b97f4a7c15ULL);
+                    hk ^= hk >> 30; hk *= 0xbf58476d1ce4e5b9ULL;
+                    hk ^= hk >> 27; hk *= 0x94d049bb133111ebULL;
+                    hk ^= hk >> 31;
+                    const double u_rand = ((double)(hk >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                    chosen = (int)h.canon_ord[(size_t)(h.n_comp - 1)];
+                    for (u8 ci = 0; ci < h.n_comp; ++ci) {
+                        if (u_rand <= h.canon_cdf[ci]) { chosen = (int)h.canon_ord[ci]; break; }
+                    }
+                }
+                f.p[i] = 2 * h.copy_u[(size_t)chosen] + (u32)(rev ? 1 : 0);
+            }
+            return true;
+        };
+        fragments.scan([&](vector<Frag>& A, vector<Frag>& B, vector<u8>& st) {
+            for (size_t i = 0; i < st.size(); ++i) {
+                if (st[i] == 0) continue;
+                if (st[i] == 4) {
+                    const Frag origA = A[i], origB = B[i];
+                    if (!remap_one(A[i], &origB) || !remap_one(B[i], &origA)) {
+                        st[i] = 0;
+                    } else {
+                        // Drop discordant st==4 pairs whose two mates enter/exit the SAME split hub on different copies!
+                        bool discord = false;
+                        for (size_t ia = 0; ia < origA.p.size() && !discord; ++ia) {
+                            const u32 ua = origA.p[ia] >> 1;
+                            if (ua >= N || split_hub_of[ua] < 0) continue;
+                            for (size_t ib = 0; ib < origB.p.size(); ++ib) {
+                                if ((origB.p[ib] >> 1) == ua && (A[i].p[ia] >> 1) != (B[i].p[ib] >> 1)) {
+                                    discord = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (discord) st[i] = 0;
+                    }
+                } else {
+                    if (!remap_one(A[i], nullptr)) st[i] = 0;
+                }
+            }
+            next_f.append(G, st, A, B);
+        });
+        fragments.swap(next_f);
+
+        // 6. Compact newly-linear chains and canonicalize unitig order for 100% determinism!
+        compact_graph_and_fragments(G, fragments, cf.tmp_dir);
+    }
+    return k_eff;
 }
 
 }  // namespace wpe
