@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("assemble", help="Assemble isoforms (reference-guided from BAM/CRAM or de novo from FASTQ)")
     a.add_argument("--bam", nargs="+", help="One or more coordinate-sorted BAM/CRAM files (short, long, or hybrid)")
-    a.add_argument("--ref", help="Reference genome FASTA (required for --out-fasta in BAM mode; optional otherwise)")
+    a.add_argument("--ref", help="Reference genome FASTA (recommended in BAM mode; required for --out-fasta, chimeric fusion/circRNA calling, intron-free stranded auto-detection without -G, and canonical splice-site scoring)")
     a.add_argument("-1", "--r1", nargs="+", help="De novo FASTQ/FASTA reads (R1 or single-end/long reads)")
     a.add_argument("-2", "--r2", nargs="+", help="De novo paired-end R2 FASTQ/FASTA reads")
     a.add_argument("-o", "--output", required=True, help="Output GTF (ref-guided) or FASTA (de novo)")

@@ -102,7 +102,8 @@ class Matrix {
     }
 
   public:
-    static void write(const string& path, const Sample& S, const Lines& L, int D, int th) {
+    static void write(const string& path, const Sample& S, const Lines& L, int D, int th,
+                      const std::function<void(File&)>& extra = nullptr) {
         File f(path);
         f.printf("cell_barcode\ttranscript_id\tgene_id\tcount\n");
         struct Job {
@@ -126,6 +127,7 @@ class Matrix {
             });
             for (size_t k = 0; k < n; ++k) f.write_bytes(job[a + k].rows.data(), job[a + k].rows.size()), string().swap(job[a + k].rows);
         }
+        if (extra) extra(f);
         f.close();
     }
 };

@@ -110,6 +110,7 @@ ext_modules = [
             "src/weft/csrc/ref_guided/frames.hpp",
             "src/weft/csrc/ref_guided/lines.hpp",
             "src/weft/csrc/ref_guided/cells.hpp",
+            "src/weft/csrc/ref_guided/chimera.hpp",
             "src/weft/csrc/ref_guided/engine.hpp",
         ],
         libraries=["z", "dl"] if sys.platform.startswith("linux") else ["z"],

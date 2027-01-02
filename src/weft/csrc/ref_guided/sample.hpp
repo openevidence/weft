@@ -124,12 +124,15 @@ struct Sample {
     vector<u8> bam_len_conflict;             // 1 if multiple BAMs disagree on @SQ LN
     Genome G;
     vector<vector<Coded>> read;   // by chromosome, before their introns are judged
-    vector<vector<Coded>> other;  // other alignments of reads than the first ones
-    vector<Segment> segment;     // and after that
+    vector<vector<Coded>> other;    // other alignments of reads than the first ones
+    vector<Segment> segment;        // and after that
+    vector<SplitPiece> splits;      // compact 0x800 / SA:Z: split pieces across all BAMs
+    vector<CrossMate> cross_mates;  // strictly discordant spanning mate pairs across all BAMs
     std::unique_ptr<Cells> cells;           // if they are of interest
     Guide guide;                            // an annotation, if one is given
     bool strandless = false;                // nothing tells the strand of the transcripts: all are written without one
     double total_molecules = 0;             // mapped molecules (pairs + single reads) for FPKM normalization
+    double split_file_molecules = 0;        // mapped molecules strictly from BAMs emitting 0x800/SA splits
     double piece = 200;          // mean length of a molecule that is no whole one, as far as it is seen
     double fragment = 200;       // the same for pairs and short reads
     double longest = 600;        // 99.5% of these are shorter
@@ -268,10 +271,16 @@ static void read_file(const string& path, int file, const Cfg& cf, Sample& S, Re
     vector<int> number;
     Reads::Count C;
     vector<vector<Coded>> v;
+    vector<SplitPiece> file_splits;
+    vector<CrossMate> file_cross;
     {
         Bam B(path, cf.th, cf.genome_path, cf.htslib);
         number = chromosomes(B, path, S);
-        v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th, file).all(B, C);
+        v = Reads(B, S.G, S.guide, number, S.cells.get(), cf.D, cf.th, file).all(B, C, &file_splits, &file_cross);
+    }
+    if (C.saw_supp_no_sa) {
+        Bam B2(path, cf.th, cf.genome_path, cf.htslib);
+        Reads::fill_missing_sa_primaries(B2, file, number, S.cells.get(), file_splits);
     }
     // An instrument that reads whole molecules reads short and broken ones, too: if most single reads are longer than
     // those of other instruments, each of them is a molecule
@@ -588,6 +597,23 @@ static void read_file(const string& path, int file, const Cfg& cf, Sample& S, Re
     v.resize(number.size());
     gather(v, cf.cells, cf.th);
     for (size_t c = 0; c < number.size(); ++c) std::move(v[c].begin(), v[c].end(), std::back_inserter(S.read[number[c]]));
+    if (!file_splits.empty()) {
+        for (auto& sp : file_splits) {
+            const int k = (sp.flags & 4) ? 1 : 0;
+            const int ls = library.strand[k];
+            if (ls == 0 || ls == Library::FORWARD || file_strandless) {
+                sp.lib_s = 2;
+            } else {
+                const bool first = (sp.flags & 4) || (sp.flags & 8);
+                const u8 dir = (u8)((bool)sp.align_s == first);
+                sp.lib_s = (u8)(dir ^ (u8)(ls < 0));
+            }
+        }
+        S.splits.insert(S.splits.end(), file_splits.begin(), file_splits.end());
+        S.split_file_molecules += file_mols;
+    }
+    if (!file_cross.empty())
+        S.cross_mates.insert(S.cross_mates.end(), file_cross.begin(), file_cross.end());
 }
 
 static Sample read_sample(const vector<string>& paths, const string& genome, const string& guide, const Cfg& cf) {
@@ -634,6 +660,10 @@ static Sample read_sample(const vector<string>& paths, const string& genome, con
     }
     if (paths.size() > 1) gather(S.read, cf.cells, cf.th);
     S.total_molecules = (double)C.pairs + (double)C.single;
+    if (S.G.empty() || S.splits.empty()) {
+        S.splits.clear(); S.splits.shrink_to_fit();
+        S.cross_mates.clear(); S.cross_mates.shrink_to_fit();
+    }
     const auto& l = C.length;
     const double shown = std::accumulate(l.begin(), l.end(), 0.0);
     if (shown > 0) {

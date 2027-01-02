@@ -6,6 +6,7 @@
 #pragma once
 #include "borders.hpp"
 #include "cells.hpp"
+#include "chimera.hpp"
 #include "frames.hpp"
 #include "learn.hpp"
 #include "lone.hpp"
@@ -504,15 +505,32 @@ static int assemble(const Request& R, const Cfg& cf) {
             }
         }
     }
-    write(R.out, R.sequences, S, L);
-    if (!R.gene_abund.empty()) write_gene_abund(R.gene_abund, S, L);
-    if (!R.ballgown_dir.empty()) write_ballgown(R.ballgown_dir, S, L);
-    if (!R.matrix.empty()) Matrix::write(R.matrix, S, L, cf.D, cf.th);
+    vector<ChimericCall> chimeras;
+    if (!cf.estimate_only && !S.splits.empty()) chimeras = Chimera::find(S, L.v, cf.D, cf.umis);
+    vector<double> ch_rates, ch_counts;
+    ch_rates.reserve(chimeras.size());
+    ch_counts.reserve(chimeras.size());
+    for (const auto& c : chimeras) ch_rates.push_back(c.rate), ch_counts.push_back(c.est_counts);
+    const Norm N_joint = Norm::from(S, L, ch_rates, ch_counts);
+    write(R.out, R.sequences, S, L, &N_joint,
+          chimeras.empty() ? std::function<void(File&, File*, const Norm&)>(nullptr)
+                           : [&](File& gf, File* fa, const Norm& nj) { Chimera::write_gtf_and_fasta_into(gf, fa, S, chimeras, nj); });
+    if (!R.gene_abund.empty())
+        write_gene_abund(R.gene_abund, S, L, &N_joint,
+                         chimeras.empty() ? std::function<void(File&, const Norm&)>(nullptr)
+                                          : [&](File& af, const Norm& nj) { Chimera::write_gene_abund_into(af, S, chimeras, nj); });
+    if (!R.ballgown_dir.empty())
+        write_ballgown(R.ballgown_dir, S, L, &N_joint,
+                       chimeras.empty() ? vector<BallgownExtra>{} : Chimera::to_ballgown_extra(chimeras, N_joint));
+    if (!R.matrix.empty())
+        Matrix::write(R.matrix, S, L, cf.D, cf.th,
+                      chimeras.empty() ? std::function<void(File&)>(nullptr)
+                                       : [&](File& mf) { Chimera::write_cell_matrix_into(mf, S, chimeras); });
     LOG("done");
-    if (L.v.empty() && S.raw_introns >= 10 && S.kept_introns == 0)
+    if (L.v.empty() && chimeras.empty() && S.raw_introns >= 10 && S.kept_introns == 0)
         last_warning_buf() = "all " + std::to_string(S.raw_introns) +
             " observed splice junctions were rejected (typical of genomic DNA or synthetic sequences lacking eukaryotic splice-site motifs).";
-    return L.v.size();
+    return L.v.size() + chimeras.size();
 }
 
 static inline string& last_error_buf() {

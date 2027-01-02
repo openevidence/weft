@@ -7,6 +7,35 @@
 
 namespace weft::rg {
 
+// Compact chimeric split-alignment record (collected strictly on 0x800 or SA:Z:-tagged records -> 0 B on zero-0x800 BAMs)
+struct SplitPiece {
+    u64 qhash = 0;          // 64-bit hash of (file, pure qname, mate bit) — immune to HI:i: & cross-BAM qname collisions
+    u64 umi = 0;            // UMI hash when --umi is active (0 otherwise)
+    int chrom = -1;         // sample chromosome index (S.chrom)
+    int start = 0;          // 0-based genomic start
+    int end = 0;            // 0-based half-open genomic end
+    int first_blk_end = 0;  // end of first aligned exon block before any CIGAR N intron (prevents intron collapse)
+    int last_blk_start = 0; // start of last aligned exon block after any CIGAR N intron
+    int qstart = 0;         // 0-based query start on forward read strand
+    int qend = 0;           // 0-based query end on forward read strand
+    u32 cell = 0;           // cell barcode ID when --cell-matrix / --umi active (0 otherwise)
+    u8 align_s = 0;         // genomic alignment strand: 0='+', 1='-'
+    u8 lib_s = 2;           // resolved transcript strand: 0='+', 1='-', 2=unknown/unstranded
+    u8 mapq = 0;            // BAM MAPQ
+    u8 flags = 0;           // bit0=is_supp, bit1=has_sa, bit2=is_single, bit3=is_r1, bit4=has_umi
+};
+
+// Compact discordant mate half-record (emitted symmetrically on R1 & R2 ONLY when THAT mate has MAPQ >= 20!)
+struct CrossMate {
+    u64 pair_key = 0;  // 64-bit hash of (file, pure qname) — joins R1 + R2 to verify BOTH mates have MAPQ >= 20
+    int chrom = -1;
+    int pos = 0;
+    u8 strand = 0;     // 0='+', 1='-'
+    u8 is_r1 = 0;      // 1=R1 (0x40), 0=R2 (0x80)
+    u8 mapq = 0;
+    u8 pad = 0;
+};
+
 // how often a length was seen, on a logarithmic scale
 struct Lengths {
     std::map<int, double> h;
@@ -95,6 +124,7 @@ class Reads {
         double spliced[2] = {}, same[2] = {}, silent = 0;
         double elsewhere[2] = {};  // other places of reads that lie in several, as the aligner says; and those in the file
         vector<int> raw_end;       // max raw un-trimmed alignment end (start + covers) per sample chrom BEFORE tails()
+        bool saw_supp_no_sa = false;
         void add(const Count& o) {
             for (int l = 0; l <= LONG; ++l) length[l] += o.length[l];
             records += o.records, used += o.used, pairs += o.pairs, joined += o.joined, single += o.single;
@@ -102,6 +132,7 @@ class Reads {
             for (int k : {0, 1}) spliced[k] += o.spliced[k], same[k] += o.same[k], elsewhere[k] += o.elsewhere[k];
             if (o.raw_end.size() > raw_end.size()) raw_end.resize(o.raw_end.size(), 0);
             for (size_t i = 0; i < o.raw_end.size(); ++i) raw_end[i] = std::max(raw_end[i], o.raw_end[i]);
+            saw_supp_no_sa = saw_supp_no_sa || o.saw_supp_no_sa;
         }
     };
     struct Blocks {
@@ -176,6 +207,8 @@ class Reads {
     struct Slice : Pile {
         vector<Mate> mate;
         vector<pair<int, Coded>> out;  // by chromosome
+        vector<SplitPiece> splits;
+        vector<CrossMate> cross;
         i64 from = 0, to = 0;          // places of the first and the last record
         bool sorted = true;
     };
@@ -282,7 +315,9 @@ class Reads {
         if (name < 1 || bases < 0 || a.chrom >= (int)B.size.size() ||
             32 + name + 4 * (i64)ops + ((i64)bases + 1) / 2 + bases > e - p)
             return;  // its parts do not fit: it is not used
-        if (flag & 0x804 || a.chrom < 0) return;
+        if ((flag & 0x4) || a.chrom < 0) return;
+        const bool is_supp = (flag & 0x800) != 0;
+        if (is_supp && (flag & 0x100)) return;
         a.other = flag & 0x100;
         const u8 *q = p + 32, *cigar = q + name, *seq = cigar + 4 * (size_t)ops;
         a.doubt = p[9] >= SURE ? 0 : p[9] ? 1 : 2;
@@ -293,11 +328,12 @@ class Reads {
         Owner owner;
         u64 h = 1469598103934665603ULL;
         for (int i = 0; i + 1 < name; ++i) h = (h ^ q[i]) * 1099511628211ULL;
+        const u64 qname_h = h;
         const u64 id = mix(h);
         int chain[2] = {0, 0};  // scores of the best place and of the second one, from minimap2
         bool counted = false;   // the aligner says how many places there are
         const u8* t = seq + ((size_t)bases + 1) / 2 + bases;
-        bool told = false;
+        bool told = false, has_sa = false, has_umi = false;
         while (t + 3 < e) {
             const char k0 = t[0], k1 = t[1], ty = t[2];
             t += 3;
@@ -328,7 +364,8 @@ class Reads {
                 if (k0 == 't' && k1 == 's' && l == 1 && (*s == '+' || *s == '-'))
                     a.strand = (*s == '+') != !(flag & 16), told = true;
                 if (cells && cells->tag[0] == k0 && cells->tag[1] == k1) owner.cell = cells->find(string(s, l));
-                if (cells && cells->umi[0] == k0 && cells->umi[1] == k1 && cells->count) Cells::read(s, l, owner);
+                if (cells && cells->umi[0] == k0 && cells->umi[1] == k1 && cells->count && Cells::read(s, l, owner)) has_umi = true;
+                if (k0 == 'S' && k1 == 'A' && l > 0) has_sa = true;
                 if (t < e) ++t;
             } else if (ty == 'B' && t + 5 <= e) {
                 const char s = *t;
@@ -356,10 +393,66 @@ class Reads {
         if (a.other || (counted ? a.places > 1 : 2 * chain[1] > chain[0] || a.doubt == 2))
             a.both = both, a.link = {id >> 16 << 16 | file, (u16)std::clamp(wrong, 0, 65535), (u16)std::min<i64>(bare, 65535)};
         const int start = Bam::i32(p + 4);  // no alignment leaves its chromosome or its read
-        if (start < 0 || start + covers > B.size[a.chrom] || (bases && holds != bases)) return;
+        if (start < 0 || start + covers > B.size[a.chrom] || (!is_supp && bases && holds != bases)) return;
+        const int c = number[a.chrom];
+        const u64 file_salt = (u64)(u32)(file >> 2) * 0x9e3779b97f4a7c15ULL;
+        if ((is_supp || has_sa) && !a.other && c >= 0 && n > 0) {
+            int lclip = 0, rclip = 0, qaln = 0;
+            i64 rpos = start, fbe = -1, lbs = start;
+            bool saw_n = false;
+            for (int i = 0; i < n; ++i) {
+                const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
+                if (z == 4 || z == 5) {
+                    if (qaln == 0) lclip += l;
+                    else rclip += l;
+                } else if (z == 0 || z == 1 || z == 7 || z == 8) {
+                    qaln += l;
+                }
+                if (z == 3) {  // CIGAR N intron
+                    if (!saw_n) fbe = rpos, saw_n = true;
+                    rpos += l;
+                    lbs = rpos;
+                } else if (0x18d >> z & 1) {
+                    rpos += l;
+                }
+            }
+            if (qaln >= 15) {
+                const bool rev = (flag & 16) != 0;
+                const bool one = !(flag & 1), first = one || (flag & 64);
+                const int qs = rev ? rclip : lclip;
+                const int raw_end = (int)std::min<i64>(INT32_MAX, start + covers);
+                const int first_end = (fbe >= 0) ? (int)std::min<i64>(INT32_MAX, fbe) : raw_end;
+                const int last_start = saw_n ? (int)std::min<i64>(INT32_MAX, lbs) : start;
+                const u64 qh = mix(qname_h ^ file_salt ^ (first ? 0x9e3779b97f4a7c15ULL : 0xbf58476d1ce4e5b9ULL));
+                const u8 fl = (u8)((is_supp ? 1 : 0) | (has_sa ? 2 : 0) | (one ? 4 : 0) | (first ? 8 : 0) |
+                                   (has_umi ? 16 : 0));
+                S.splits.push_back({qh, owner.umi, c, start, raw_end, first_end, last_start,
+                                    qs, qs + qaln, owner.cell, (u8)rev, (u8)2, p[9], fl});
+                if (is_supp && !has_sa) C.saw_supp_no_sa = true;
+            }
+        }
+        if (is_supp) return;
+        // Symmetric discordant mate half-records (collected on BOTH R1 and R2 ONLY when THIS read has MAPQ >= 20!)
+        // Excludes normal 0..2.5 Mb inward linear spliced introns -> ~0 B on concordant BAMs, 100% mate-swap invariant!
+        if (!a.other && c >= 0 && (flag & 0x1) && !(flag & 0x8) && ((flag & 0x40) || (flag & 0x80)) && p[9] >= 20) {
+            const int mc_bam = Bam::i32(p + 20), mp = Bam::i32(p + 24);
+            const int mc = (mc_bam >= 0 && mc_bam < (int)number.size()) ? number[mc_bam] : -1;
+            if (mc >= 0 && mp >= 0) {
+                const u8 s1 = (flag & 16) ? 1 : 0, s2 = (flag & 32) ? 1 : 0;
+                const bool inter = (mc != c);
+                const bool inv = (!inter && s1 == s2);
+                const bool outw = (!inter && ((start < mp && s1 == 1 && s2 == 0) || (mp < start && s1 == 0 && s2 == 1))
+                                   && std::abs(mp - start) >= 200);
+                const bool far = (!inter && std::abs(mp - start) > 2500000);
+                if (inter || inv || outw || far) {
+                    const u64 pk = mix(qname_h ^ file_salt);
+                    const u8 is_r1 = (flag & 0x40) ? 1 : 0;
+                    S.cross.push_back({pk, c, start, s1, is_r1, p[9], 0});
+                }
+            }
+        }
         const size_t o = S.block.size();
         int x = start, from = x, y = 0, aligned = 0;
-        const int c = number[a.chrom];
         if (c >= 0) {
             if ((size_t)c >= C.raw_end.size()) C.raw_end.resize((size_t)c + 1, 0);
             const int raw_hi = (int)std::min<i64>(INT32_MAX, start + covers);
@@ -807,7 +900,8 @@ class Reads {
     Reads(const Bam& B_, const Genome& G_, const Guide& guide_, const vector<int>& number_, Cells* cells_, int D_, int th, int file_)
         : B(B_), G(G_), guide(guide_), number(number_), mend(G_, guide_), cells(cells_), D(D_), file((u64)file_ % (1 << 14) * 4), wait(th) {}
     // The molecules of a file, by chromosome, and then those of other alignments than the first one of a read
-    vector<vector<Coded>> all(Bam& file, Count& total) {
+    vector<vector<Coded>> all(Bam& file, Count& total, vector<SplitPiece>* out_splits = nullptr,
+                              vector<CrossMate>* out_cross = nullptr) {
         const int th = wait.size();
         vector<vector<Coded>> out(list(0, true) * 2);
         vector<Count> C(th);
@@ -826,7 +920,7 @@ class Reads {
         while (file.next()) {
             const size_t n = B.record.size();
             each_of(S.size(), th, [&](size_t s) {
-                S[s].clear(), S[s].out.clear(), S[s].from = S[s].to = -1, S[s].sorted = true;
+                S[s].clear(), S[s].out.clear(), S[s].splits.clear(), S[s].cross.clear(), S[s].from = S[s].to = -1, S[s].sorted = true;
                 for (size_t i = n * s / S.size(); i < n * (s + 1) / S.size(); ++i) {
                     const u8* p = B.record[i];
                     const i64 at = Bam::i32(p) < 0 ? INT64_MAX : place(Bam::i32(p), Bam::i32(p + 4));
@@ -845,12 +939,93 @@ class Reads {
             each_of(th, th, [&](size_t w) { match(S, w, sorted, here, C[omp_get_thread_num()]); });
             each_of(S.size(), th, [&](size_t s) { build(S[s], C[omp_get_thread_num()]); });
             collect(S), collect(wait);
+            if (out_splits)
+                for (auto& s : S)
+                    out_splits->insert(out_splits->end(), s.splits.begin(), s.splits.end());
+            if (out_cross)
+                for (auto& s : S)
+                    out_cross->insert(out_cross->end(), s.cross.begin(), s.cross.end());
         }
         each_of(th, th, [&](size_t w) { close(wait[w], sorted, C[omp_get_thread_num()]); });
         collect(wait);
         vector<Waiting>(th).swap(wait);
         for (auto& c : C) total.add(c);
         return out;
+    }
+    // Targeted fallback pass ONLY for non-standard synthetic BAMs emitting 0x800 without SA:Z: on primary
+    static void fill_missing_sa_primaries(Bam& file, int file_idx, const vector<int>& number, Cells* cells,
+                                          vector<SplitPiece>& splits) {
+        std::unordered_set<u64> want, have_prim;
+        for (const auto& sp : splits) {
+            if (sp.flags & 1) want.insert(sp.qhash);
+            else have_prim.insert(sp.qhash);
+        }
+        for (u64 qh : have_prim) want.erase(qh);
+        if (want.empty()) return;
+        const u64 file_salt = (u64)((u32)file_idx % (1u << 14)) * 0x9e3779b97f4a7c15ULL;
+        while (file.next()) {
+            for (const u8* p : file.record) {
+                const u8* e = p + Bam::i32(p - 4);
+                const int chrom = Bam::i32(p), name = p[8], ops = p[12] | p[13] << 8,
+                          bases = Bam::i32(p + 16), flag = p[14] | p[15] << 8;
+                if ((flag & 0x904) || chrom < 0 || chrom >= (int)number.size() || name < 1 || bases < 0 ||
+                    32 + name + 4 * (i64)ops + ((i64)bases + 1) / 2 + bases > e - p) continue;
+                const u8 *q = p + 32, *cigar = q + name, *seq = cigar + 4 * (size_t)ops;
+                u64 h = 1469598103934665603ULL;
+                for (int i = 0; i + 1 < name; ++i) h = (h ^ q[i]) * 1099511628211ULL;
+                const bool one = !(flag & 1), first = one || (flag & 64);
+                const u64 qh = mix(h ^ file_salt ^ (first ? 0x9e3779b97f4a7c15ULL : 0xbf58476d1ce4e5b9ULL));
+                if (!want.count(qh)) continue;
+                Owner owner;
+                bool has_umi = false;
+                const u8* t = seq + ((size_t)bases + 1) / 2 + bases;
+                int n = ops;
+                while (t + 3 < e) {
+                    const char k0 = t[0], k1 = t[1], ty = t[2];
+                    t += 3;
+                    if (ty == 'A' || ty == 'c' || ty == 'C') { if (t + 1 > e) break; t += 1; }
+                    else if (ty == 's' || ty == 'S') { if (t + 2 > e) break; t += 2; }
+                    else if (ty == 'i' || ty == 'I' || ty == 'f') { if (t + 4 > e) break; t += 4; }
+                    else if (ty == 'Z' || ty == 'H') {
+                        const char* s = (const char*)t;
+                        while (t < e && *t) ++t;
+                        const size_t l = (const char*)t - s;
+                        if (cells && cells->tag[0] == k0 && cells->tag[1] == k1) owner.cell = cells->find(string(s, l));
+                        if (cells && cells->umi[0] == k0 && cells->umi[1] == k1 && cells->count && Cells::read(s, l, owner)) has_umi = true;
+                        if (t < e) ++t;
+                    } else if (ty == 'B' && t + 5 <= e) {
+                        const char s = *t;
+                        const i64 m = Bam::i32(t + 1), sz = 5 + m * (s == 'c' || s == 'C' ? 1 : s == 's' || s == 'S' ? 2 : 4);
+                        if (m < 0 || sz > e - t) break;
+                        if (k0 == 'C' && k1 == 'G' && s == 'I') cigar = t + 5, n = (int)m;
+                        t += sz;
+                    } else break;
+                }
+                const int start = Bam::i32(p + 4), c = number[chrom];
+                if (start < 0 || c < 0) continue;
+                i64 covers = 0, rpos = start, fbe = -1, lbs = start;
+                int lclip = 0, rclip = 0, qaln = 0;
+                bool saw_n = false;
+                for (int i = 0; i < n; ++i) {
+                    const int l = op(cigar, i) >> 4, z = op(cigar, i) & 15;
+                    if (0x18d >> z & 1) covers += l;
+                    if (z == 4 || z == 5) { if (qaln == 0) lclip += l; else rclip += l; }
+                    else if (z == 0 || z == 1 || z == 7 || z == 8) qaln += l;
+                    if (z == 3) { if (!saw_n) fbe = rpos, saw_n = true; rpos += l; lbs = rpos; }
+                    else if (0x18d >> z & 1) rpos += l;
+                }
+                if (qaln >= 15 && start + covers <= file.size[chrom]) {
+                    const bool rev = (flag & 16) != 0;
+                    const int qs = rev ? rclip : lclip;
+                    const int raw_end = (int)std::min<i64>(INT32_MAX, start + covers);
+                    const int first_end = (fbe >= 0) ? (int)std::min<i64>(INT32_MAX, fbe) : raw_end;
+                    const int last_start = saw_n ? (int)std::min<i64>(INT32_MAX, lbs) : start;
+                    const u8 fl = (u8)((one ? 4 : 0) | (first ? 8 : 0) | (has_umi ? 16 : 0));
+                    splits.push_back({qh, owner.umi, c, start, raw_end, first_end, last_start,
+                                      qs, qs + qaln, owner.cell, (u8)rev, (u8)2, p[9], fl});
+                }
+            }
+        }
     }
 
   private:

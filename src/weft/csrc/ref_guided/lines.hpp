@@ -216,25 +216,38 @@ struct Norm {
     float most = 0;
     double all = 0;
     double fpkm_denom = 0;
-    static Norm from(const Sample& S, const Lines& L) {
+    static Norm from(const Sample& S, const Lines& L,
+                     const vector<double>& extra_rates = {}, const vector<double>& extra_counts = {}) {
         Norm N;
         for (auto& t : L.v) N.most = std::max(N.most, t.rate);
+        for (double r : extra_rates) N.most = std::max(N.most, (float)r);
         Sum all_r, sum_c;
         for (auto& t : L.v) {
             all_r += N.most > 0 ? t.rate / N.most : 0.0;
             sum_c += t.est_counts;
         }
+        for (double r : extra_rates) all_r += N.most > 0 ? r / N.most : 0.0;
+        for (double c : extra_counts) sum_c += c;
         N.all = (double)all_r;
         N.fpkm_denom = std::max(S.total_molecules, (double)sum_c);
         return N;
     }
     double tpm(const Line& t) const { return all > 0 && most > 0 ? 1e6 * (t.rate / most) / all : 0.0; }
+    double tpm_rate(double r) const { return all > 0 && most > 0 ? 1e6 * (r / most) / all : 0.0; }
     double fpkm(const Line& t, int tx_len) const {
         return fpkm_denom > 0 && tx_len > 0 ? 1e9 * t.est_counts / ((double)tx_len * fpkm_denom) : 0.0;
     }
 };
 
-static void write(const string& path, const string& sequences, const Sample& S, const Lines& L) {
+struct BallgownExtra {
+    int chrom = 0, strand = 0;
+    string t_name, gene_id, gene_name;
+    vector<Block> exons;
+    double cov = 0.0, fpkm = 0.0;
+};
+
+static void write(const string& path, const string& sequences, const Sample& S, const Lines& L,
+                  const Norm* shared_norm = nullptr, const std::function<void(File&, File*, const Norm&)>& extra = nullptr) {
     File f(path);
     std::unique_ptr<File> fa;
     if (!sequences.empty()) fa.reset(new File(sequences));
@@ -243,7 +256,7 @@ static void write(const string& path, const string& sequences, const Sample& S, 
 #endif
     f.printf("# found_again: probability that another, independent sample shows the transcript%s\n",
              S.guide.empty() ? "" : "; beside an annotation, that it is real");
-    const Norm N = Norm::from(S, L);
+    const Norm N = shared_norm ? *shared_norm : Norm::from(S, L);
     for (size_t k = 0; k < L.v.size(); ++k) {
         const Line& t = L.v[k];
         const string gid = L.gene(k), tid = L.transcript(k);
@@ -289,15 +302,17 @@ static void write(const string& path, const string& sequences, const Sample& S, 
         for (char& x : q) x = "ACGTN"[(int)x];
         fa->printf(">%s %s:%d-%d(%c)\n%s\n", tid.c_str(), c, exon[0].first + 1, exon.back().second, s, q.c_str());
     }
+    if (extra) extra(f, fa.get(), N);
     f.close();
     if (fa) fa->close();
 }
 
 // StringTie-compatible gene abundance table (-A) with est_counts for DESeq2/edgeR/nf-core/rnaseq
-static void write_gene_abund(const string& path, const Sample& S, const Lines& L) {
+static void write_gene_abund(const string& path, const Sample& S, const Lines& L,
+                             const Norm* shared_norm = nullptr, const std::function<void(File&, const Norm&)>& extra = nullptr) {
     File f(path);
     f.printf("Gene ID\tGene Name\tReference\tStrand\tStart\tEnd\tCoverage\tFPKM\tTPM\test_counts\n");
-    const Norm N = Norm::from(S, L);
+    const Norm N = shared_norm ? *shared_norm : Norm::from(S, L);
     struct GeneRow {
         string gene_id, gene_name, chrom;
         char strand = '+';
@@ -343,11 +358,13 @@ static void write_gene_abund(const string& path, const Sample& S, const Lines& L
                  r.gene_id.c_str(), r.gene_name.empty() ? "-" : r.gene_name.c_str(),
                  r.chrom.c_str(), r.strand, r.start, r.end, r.cov, r.fpkm, r.tpm, r.est_counts);
     }
+    if (extra) extra(f, N);
     f.close();
 }
 
 // Ballgown & Bioconductor tximport(type="stringtie") tables (-B): t_data, e_data, i_data, e2t, i2t
-static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
+static void write_ballgown(const string& dir, const Sample& S, const Lines& L,
+                           const Norm* shared_norm = nullptr, const vector<BallgownExtra>& extra_tx = {}) {
     // Portable recursive mkdir (compatible with macOS 10.13 universal2 SDK where std::filesystem is unavailable)
     for (size_t i = 1; i <= dir.size(); ++i) {
         if (i == dir.size() || dir[i] == '/') {
@@ -365,7 +382,7 @@ static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
             fail("cannot create Ballgown output directory " + dir, CANNOT_WRITE);
     }
 
-    const Norm N = Norm::from(S, L);
+    const Norm N = shared_norm ? *shared_norm : Norm::from(S, L);
     struct FeatureKey {
         int chrom, strand, start, end;  // 0-based half-open [start, end)
         bool operator<(const FeatureKey& o) const {
@@ -379,9 +396,17 @@ static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
     vector<vector<Block>> tx_exons(L.v.size());
     for (size_t k = 0; k < L.v.size(); ++k) {
         tx_exons[k] = L.v[k].exons();
-        for (const Block& b : tx_exons[k]) exons.push_back({L.v[k].chrom, L.v[k].strand, b.first, b.second});
+        const int sk = S.strandless ? 0 : L.v[k].strand;
+        for (const Block& b : tx_exons[k]) exons.push_back({L.v[k].chrom, sk, b.first, b.second});
         for (size_t i = 0; i + 1 < tx_exons[k].size(); ++i)
-            introns.push_back({L.v[k].chrom, L.v[k].strand, tx_exons[k][i].second, tx_exons[k][i + 1].first});
+            introns.push_back({L.v[k].chrom, sk, tx_exons[k][i].second, tx_exons[k][i + 1].first});
+    }
+    for (const auto& ex_t : extra_tx) {
+        const int sk = S.strandless ? 0 : ex_t.strand;
+        for (const Block& b : ex_t.exons) exons.push_back({ex_t.chrom, sk, b.first, b.second});
+        for (size_t i = 0; i + 1 < ex_t.exons.size(); ++i)
+            if (ex_t.exons[i].second < ex_t.exons[i + 1].first)
+                introns.push_back({ex_t.chrom, sk, ex_t.exons[i].second, ex_t.exons[i + 1].first});
     }
     std::sort(exons.begin(), exons.end());
     exons.erase(std::unique(exons.begin(), exons.end()), exons.end());
@@ -505,6 +530,17 @@ static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
                     tid.c_str(), ex.size(), tx_len, gid.c_str(), gname.empty() ? "." : gname.c_str(),
                     (double)t.cov, N.fpkm(t, tx_len));
         }
+        for (size_t j = 0; j < extra_tx.size(); ++j) {
+            const auto& ex_t = extra_tx[j];
+            if (ex_t.exons.empty()) continue;
+            int tx_len = 0;
+            for (const Block& b : ex_t.exons) tx_len += b.second - b.first;
+            const char s = S.strandless ? '.' : "+-"[ex_t.strand];
+            f.printf("%zu\t%s\t%c\t%d\t%d\t%s\t%zu\t%d\t%s\t%s\t%.6f\t%.6f\n",
+                    L.v.size() + j + 1, S.chrom[ex_t.chrom].c_str(), s, ex_t.exons[0].first + 1, ex_t.exons.back().second,
+                    ex_t.t_name.c_str(), ex_t.exons.size(), tx_len, ex_t.gene_id.c_str(),
+                    ex_t.gene_name.empty() ? "." : ex_t.gene_name.c_str(), ex_t.cov, ex_t.fpkm);
+        }
         f.close();
     }
     // 2. e_data.ctab
@@ -541,10 +577,20 @@ static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
         File f(join_path("e2t.ctab"));
         f.printf("e_id\tt_id\n");
         for (size_t k = 0; k < L.v.size(); ++k) {
+            const int sk = S.strandless ? 0 : L.v[k].strand;
             for (const Block& b : tx_exons[k]) {
-                const FeatureKey key{L.v[k].chrom, L.v[k].strand, b.first, b.second};
+                const FeatureKey key{L.v[k].chrom, sk, b.first, b.second};
                 const size_t ei = (size_t)(std::lower_bound(exons.begin(), exons.end(), key) - exons.begin());
                 f.printf("%zu\t%zu\n", ei + 1, k + 1);
+            }
+        }
+        for (size_t j = 0; j < extra_tx.size(); ++j) {
+            const auto& ex_t = extra_tx[j];
+            const int sk = S.strandless ? 0 : ex_t.strand;
+            for (const Block& b : ex_t.exons) {
+                const FeatureKey key{ex_t.chrom, sk, b.first, b.second};
+                const size_t ei = (size_t)(std::lower_bound(exons.begin(), exons.end(), key) - exons.begin());
+                f.printf("%zu\t%zu\n", ei + 1, L.v.size() + j + 1);
             }
         }
         f.close();
@@ -554,11 +600,22 @@ static void write_ballgown(const string& dir, const Sample& S, const Lines& L) {
         File f(join_path("i2t.ctab"));
         f.printf("i_id\tt_id\n");
         for (size_t k = 0; k < L.v.size(); ++k) {
+            const int sk = S.strandless ? 0 : L.v[k].strand;
             const auto& ex = tx_exons[k];
             for (size_t i = 0; i + 1 < ex.size(); ++i) {
-                const FeatureKey key{L.v[k].chrom, L.v[k].strand, ex[i].second, ex[i + 1].first};
+                const FeatureKey key{L.v[k].chrom, sk, ex[i].second, ex[i + 1].first};
                 const size_t ii = (size_t)(std::lower_bound(introns.begin(), introns.end(), key) - introns.begin());
                 f.printf("%zu\t%zu\n", ii + 1, k + 1);
+            }
+        }
+        for (size_t j = 0; j < extra_tx.size(); ++j) {
+            const auto& ex_t = extra_tx[j];
+            const int sk = S.strandless ? 0 : ex_t.strand;
+            for (size_t i = 0; i + 1 < ex_t.exons.size(); ++i) {
+                if (ex_t.exons[i].second >= ex_t.exons[i + 1].first) continue;
+                const FeatureKey key{ex_t.chrom, sk, ex_t.exons[i].second, ex_t.exons[i + 1].first};
+                const size_t ii = (size_t)(std::lower_bound(introns.begin(), introns.end(), key) - introns.begin());
+                f.printf("%zu\t%zu\n", ii + 1, L.v.size() + j + 1);
             }
         }
         f.close();
