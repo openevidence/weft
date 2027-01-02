@@ -358,6 +358,7 @@ class Guide {
 
             // GFF3 exon/CDS: Parent=tx1[,tx2,...] (fallback transcript_id= / ID= / locus_tag= for prokaryotic CDS)
             vector<string> parents = split_comma(gff3_raw(v[8], "Parent"));
+            const bool has_parent = !parents.empty();
             if (parents.empty()) {
                 const string tid_attr = gff3_attr(v[8], "transcript_id");
                 if (!tid_attr.empty())
@@ -375,7 +376,7 @@ class Guide {
             string ex_gid = gff3_attr(v[8], "gene_id");
             if (ex_gid.empty() && is_cds) ex_gid = gff3_attr(v[8], "locus_tag");
             string ex_tid = gff3_attr(v[8], "transcript_id");
-            if (ex_tid.empty() && is_cds) ex_tid = gff3_attr(v[8], "ID");
+            if (ex_tid.empty() && is_cds && !has_parent) ex_tid = gff3_attr(v[8], "ID");
             string ex_sym = gff3_attr(v[8], "gene_name");
             if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene");
             if (ex_sym.empty()) ex_sym = gff3_attr(v[8], "gene_symbol");

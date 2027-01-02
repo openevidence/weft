@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.20.0 (2027-01-01)
+- **Unified Bayesian intronless & low-intron stranded RNA-seq recovery (`sample.hpp`, `plain.hpp`, `lone.hpp`):**
+  - Globally deduplicates unspliced molecules per chromosome across all thread slices, wait shards, and file chunks into sparse 1-kb occupied windows (strictly `1t == 4t == 8t == read-shuffled == BAM/SAM` invariant, immune to PCR duplicates, and invariant to large host+pathogen `@SQ` headers).
+  - Compares a symmetric bimodal stranded RNA mixture against the exact composite unimodal null `max_{K0 in {2, 6, 24, +inf}} BetaBin(K0 * p_bar, K0 * (1 - p_bar))`, rejecting `50/50` through `100/0` constant-bias dsDNA, `flag=0` + reverse noise, `Beta(1,1)`/`Beta(0.5,0.5)` overdispersed dsDNA, WES exome DNA, and LogNormal CNV WGS while recovering prokaryotic, high-GC, alternate-genetic-code, small-plasmid, and single-strand viral/phage (`--stranded`) RNA-seq.
+  - Resolves unflagged `+1/-1` orientation via an exact Jensen-protected log-Bayes-factor from `-G` guide overlap or universal `TAA/TAG` stop depletion + `RNY`/`G1` codon-phase bias (unguided `auto` orientation requires coding ORFs; pure ORF-free non-coding RNAs are recovered with `-G` or `--stranded`), clears `S.strandless`, propagates `library.strand` across paired & single reads, and combines smoothly with WEFT's existing intron-derived `S.lasting` (`1 - S.lasting(depth)` complement in `Plain`, probabilistic union in `Lone`) with zero mutation of `S.lasting` (`0`-byte parity on human spliced RNA-seq and preserved *S. pombe* multi-exon IC-F1).
+- **CDS-only GFF3 `Parent=` transcript ID preservation (`guide.hpp`):** Preserves `Parent=` as `transcript_id` on `CDS`-only GFF3 features carrying both `ID=` and `Parent=` (`ID=T0.cds0;Parent=T0` -> `transcript_id="T0"`), falling back to `ID=` only when `Parent=` is absent.
+
 ## v0.17.2 (2027-01-01)
 - **Read-threaded bipartite hub unrolling & unbounded de novo PE simplification (`WEFT-H2`):**
   - Untangles shared paralog repeat hubs in the paired-end de Bruijn graph up to the observed merged-fragment span (`k_used` up to `128–168` on real eukaryotic libraries) with flanking-prefix Hamming-distance cross-branch error modeling (`(eps_est / 3)^min(d_diff, 3)` preserving minor splice isoforms at `10,000x` depth), exact K-mer-coordinate RC/mate-swap-invariant hub-interior remapping, discordant `st == 4` hub-split pair filtering, sorted adjacency maintenance, and stranded-aware canonical component ordering.

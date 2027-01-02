@@ -179,7 +179,9 @@ class Lone {
         for (size_t i = 0; i < X.size(); ++i)
             if (asked[i].known) {
                 const Place& a = *X[i].second;
-                const double d = doubt(a), p = S.lasting(a.seen.bases / (double)(a.hi - a.lo)) * ((1 - d) * law.after(real[i], asked[i]) + d * real[i]);
+                const double l_intron = S.lasting(a.seen.bases / (double)(a.hi - a.lo));
+                const double l_rna = 1.0 - (1.0 - l_intron) * (1.0 - S.stranded_evidence);
+                const double d = doubt(a), p = l_rna * ((1 - d) * law.after(real[i], asked[i]) + d * real[i]);
                 there += p, ++many;
                 if (p > 0) found.push_back({p, X[i].first, X[i].second});
             }

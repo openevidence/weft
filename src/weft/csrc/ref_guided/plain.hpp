@@ -120,6 +120,7 @@ class Plain {
     struct Track {  // the molecules of a strand of a chromosome, or of both if they do not tell the strand
         int chrom, strand;
         Middles own[2];                   // of fragments, and of whole molecules
+        Middles same_d, opp_d;            // distinct unspliced molecules on this vs opposite strand (only when S.stranded_evidence > 0)
         vector<pair<int, double>> share;  // splice sites, and which share of the molecules there is spliced
     };
 
@@ -264,6 +265,8 @@ class Plain {
     // go on (1), or its own exon begins or ends (2). A hill that belongs to an exon is no gene of its own
     void stretch(Track& T, const vector<Run>& r, int hi, int begin, int end, Found& o) const {
         for (auto& x : T.own) x.sort();
+        const double p_prior = T.strand < 2 ? S.stranded_evidence : 0.0;
+        if (p_prior > 0.0) T.same_d.sort(), T.opp_d.sort();
         const vector<Block> h = hills(T, r, hi);
         if (h.empty()) return;
         const bool left = begin + (h[0].first == r[0].at) > 1, right = end + (h.back().second == hi) > 1;
@@ -287,19 +290,44 @@ class Plain {
             }
         }
         o.hills += h.size();
+        auto hill_strand_p = [&](const Block& b) -> double {
+            if (p_prior <= 0.0) return 0.0;
+            double bases = 0.0;
+            for (size_t z = 0; z < r.size(); ++z)
+                bases += (double)r[z].depth *
+                         std::max(0, std::min(b.second, z + 1 < r.size() ? r[z + 1].at : hi) - std::max(b.first, r[z].at));
+            const double w_no_intron = 1.0 - S.lasting(bases / std::max(1, b.second - b.first));
+            if (w_no_intron <= 0.0) return 0.0;
+            auto cnt = [&](const Middles& m) {
+                const double a0 = (m.up(2 * b.first)[0] + m.up(2 * b.first + 1)[0]) / 2.0;
+                const double a1 = (m.up(2 * b.second)[0] + m.up(2 * b.second + 1)[0]) / 2.0;
+                return std::max(0.0, a1 - a0);
+            };
+            const double a = cnt(T.same_d), b_cnt = cnt(T.opp_d);
+            if (a <= b_cnt || a + b_cnt < 2.0) return 0.0;
+            static constexpr double A0 = 3.0;
+            static const double lb0 = 2.0 * log_gamma(A0) - log_gamma(2.0 * A0);
+            const double l_null = log_gamma(a + A0) + log_gamma(b_cnt + A0) - log_gamma(a + b_cnt + 2.0 * A0) - lb0;
+            const double e = std::clamp(S.stranded_eps, 1e-3, 0.20);
+            const double l_str = a * std::log(1.0 - e) + b_cnt * std::log(e);
+            return w_no_intron * p_prior / (1.0 + std::exp(-std::clamp(l_str - l_null, -60.0, 60.0)));
+        };
         for (size_t i = left; i + right < v.size(); ++i) {
             const Block& b = v[i].place;
             const auto& f = v[i].f;
-            if (f.empty()) continue;
+            const double p_str = hill_strand_p(b);
+            if (f.empty() && p_str <= 0.0) continue;
             Alone x{b.first,
                     b.second,
-                    f[0].strand,
+                    f.empty() ? T.strand : f[0].strand,
                     T.strand,
                     left ? v[0].place.second : b.first,
                     right ? v.back().place.first : b.second,
                     {},
                     0};
-            x.p = law(f[0].chance) * again(T, r, hi, b, x.n);
+            const double p_orf = f.empty() ? 0.0 : law(f[0].chance);
+            const double p_real = 1.0 - (1.0 - p_orf) * (1.0 - p_str);
+            x.p = p_real * again(T, r, hi, b, x.n);
             double spliced = 0;
             for (auto s = std::lower_bound(T.share.begin(), T.share.end(), std::make_pair(b.first, 0.0));
                  s != T.share.end() && s->first <= b.second; ++s)
@@ -309,14 +337,24 @@ class Plain {
         }
     }
     void track(const Segment& G, Source& F, int strand, Found& o) const {
-        Track T{G.chrom, strand, {}, {}};
+        Track T{G.chrom, strand, {}, {}, {}, {}};
         bool own = false;  // are the middles needed?
+        const bool track_opp = strand < 2 && S.stranded_evidence > 0.0;
         auto blocks = [&](Sweep& W, const Molecules& M, size_t i) {
-            if (strand < 2 && M.strand(i) != strand) return;
+            if (strand < 2 && M.strand(i) != strand) {
+                if (own && track_opp && M.plain(i) && M.strand(i) == 1 - strand) {
+                    const Block *b = M[i], *end = b + M.blocks(i);
+                    T.opp_d.add(b->first + end[-1].second, 1, end[-1].second - b->first);
+                }
+                return;
+            }
             const Block *b = M[i], *end = b + M.blocks(i), *cut = b + M.cut[i];
             const int n = M.copies[i];
             const bool near = cut < end && cut->first - cut[-1].second < S.longest;
-            if (own && M.plain(i)) T.own[M.whole(i)].add(b->first + end[-1].second, n, end[-1].second - b->first);
+            if (own && M.plain(i)) {
+                T.own[M.whole(i)].add(b->first + end[-1].second, n, end[-1].second - b->first);
+                if (track_opp) T.same_d.add(b->first + end[-1].second, 1, end[-1].second - b->first);
+            }
             for (; b < end; ++b) {
                 const int from = b->first;
                 if (near && b + 1 == cut) ++b;
@@ -367,6 +405,7 @@ class Plain {
             stretch(T, r, to, left, end, o);
             r.clear();
             for (auto& x : T.own) x.forget(2 * to);
+            if (track_opp) T.same_d.forget(2 * to), T.opp_d.forget(2 * to);
         };
         Sweep::over(F, blocks, [&](int x, int in, int out) {
             for (; k < cuts.size() && cuts[k].first <= x;) {
